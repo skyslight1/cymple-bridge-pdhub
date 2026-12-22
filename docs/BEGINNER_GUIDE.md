@@ -40,16 +40,29 @@
 
 ---
 
-## 三、第 1 步：去 Releases 下载（只需 2 个文件）
+## 三、第 1 步：直接点击下载（Windows 新手只需点这 2 个！）
 
-打开本仓库右侧 **[Releases → `v0.4-rc1`](https://github.com/skyslight1/cymple-bridge-pdhub/releases/tag/v0.4-rc1)**，Windows 新手只要下载这 **2 个**：
+> *提示：仓库转公开后下面链接点一下就能直接下载（私密预览期间需登录有权限的 GitHub 账号）。*
 
-1. **`Cymple一键刷机配网工具_含esptool与三套整包固件.exe`**  
-   *（已经把刷机内核和左眼 / 右眼 / 接收棒 3 套 `0x0` 整包固件全打包在里面，双击即用，不用再单独下固件！）*
-2. **`Quest2桥接软件_debug测试签名.apk`**  
-   *（装进 Quest 2 的桥接软件）*
+1. **[⬇ 点击下载：Cymple一键刷机配网工具（含 esptool + 三套 0x0 整包固件）.exe](https://github.com/skyslight1/cymple-bridge-pdhub/releases/download/v0.4-rc1/Cymple-Flasher-WiFi-Setup-v0.4-rc1.exe)**（约 28 MB）  
+   *已经把刷机内核和左眼 / 右眼 / 接收棒 3 套 `0x0` 整包固件全打包在里面，双击即用，不用再单独下固件！*
+2. **[⬇ 点击下载：Quest2桥接软件_debug测试签名.apk](https://github.com/skyslight1/cymple-bridge-pdhub/releases/download/v0.4-rc1/cymple-ch347-bridge-debug.apk)**（约 88 KB）  
+   *装进 Quest 2 的桥接软件。*
 
-> **如果你不用 Windows 工具、想自己用乐鑫/网页刷机工具**：Releases 里也单独放了 3 个 `*_首次刷机整包_0x0地址.bin`（**烧录地址填 `0x0`**）。第一次刷机**千万别下成**带“无线OTA升级包”或“应用升级包”的小文件！
+<details>
+<summary><b>▸ 展开查看：想手动刷机 / 以后无线 OTA 升级？点这里单独下载固件 `.bin`</b></summary>
+
+- **首次刷机整包（地址必须填 `0x0`）**
+  - [左眼_ESP32-CAM_首次刷机整包_0x0地址.bin](https://github.com/skyslight1/cymple-bridge-pdhub/releases/download/v0.4-rc1/left-esp32cam-merged-0x0.bin)
+  - [右眼_ESP32-CAM_首次刷机整包_0x0地址.bin](https://github.com/skyslight1/cymple-bridge-pdhub/releases/download/v0.4-rc1/right-esp32cam-merged-0x0.bin)
+  - [接收棒_ESP32-S3_首次刷机整包_0x0地址.bin](https://github.com/skyslight1/cymple-bridge-pdhub/releases/download/v0.4-rc1/dongle-esp32s3-merged-0x0.bin)
+- **后续升级小包（⚠️ 仅用于网页 `/ota` 或 `0x10000` 更新，第一次刷机千万别用！）**
+  - [左眼_ESP32-CAM_无线OTA升级包.bin](https://github.com/skyslight1/cymple-bridge-pdhub/releases/download/v0.4-rc1/left-esp32cam-ota.bin)
+  - [右眼_ESP32-CAM_无线OTA升级包.bin](https://github.com/skyslight1/cymple-bridge-pdhub/releases/download/v0.4-rc1/right-esp32cam-ota.bin)
+  - [接收棒_ESP32-S3_应用升级包.bin](https://github.com/skyslight1/cymple-bridge-pdhub/releases/download/v0.4-rc1/dongle-esp32s3-app.bin)
+- 查看全部附件与 SHA-256 校验值：[v0.4-rc1 Release 页面](https://github.com/skyslight1/cymple-bridge-pdhub/releases/tag/v0.4-rc1)
+
+</details>
 
 ---
 
