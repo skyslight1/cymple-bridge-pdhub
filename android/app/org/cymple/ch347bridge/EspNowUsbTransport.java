@@ -138,8 +138,12 @@ public final class EspNowUsbTransport implements Closeable {
  }
 
  public boolean sendHostPing() {
-  if (closed.get()) return false;
-  return connection.bulkTransfer(outEp, HOST_PING, HOST_PING.length, 40) == HOST_PING.length;
+  return sendCommand(HOST_PING);
+ }
+
+ public boolean sendCommand(byte[] cmd4) {
+  if (closed.get() || cmd4 == null || cmd4.length == 0) return false;
+  return connection.bulkTransfer(outEp, cmd4, cmd4.length, 40) == cmd4.length;
  }
 
  @Override

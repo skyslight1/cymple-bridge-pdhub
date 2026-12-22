@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+// CympleFaceTracking + SmolSlime PD Hub v0.4 — ESP32-S3 Super Mini firmware
+//   - ESP-NOW RX (Ch 1): dual-eye Cymple V2 video -> USB "CYU2" + stats "CYS2"
+//   - SPI2 Slave (GPIO10..13): nRF52840 SmolSlime tracker packets -> USB "CYT2"
+//   - I2C FUSB302BMPX (GPIO4/5/6, EN=GPIO7, ADC=GPIO9): Quest 2 PR_SWAP 5V/3A -> USB "CYP2"
 #include <Arduino.h>
 #include <WiFi.h>
+#include <driver/spi_slave.h>
+#include <esp_heap_caps.h>
 #include <esp_log.h>
 #include <esp_now.h>
 #include <esp_wifi.h>
@@ -9,9 +15,24 @@
 #include <freertos/task.h>
 #include <string.h>
 #include "espnow_protocol.hpp"
+#include "slime_spi_protocol.hpp"
+#include "fusb302_pd.hpp"
 
 namespace {
 
+// --- PD Hub v0.4 Hardware Pin Map (DESIGN_v04.md §4.1) ---
+constexpr int PIN_I2C_SDA     = 4;
+constexpr int PIN_I2C_SCL     = 5;
+constexpr int PIN_PD_INT_N    = 6;
+constexpr int PIN_VBUS_Q2_EN  = 7;
+constexpr int PIN_NRF_RST     = 8;
+constexpr int PIN_VBUS_Q2_ADC = 9;
+constexpr int PIN_SPI_CS      = 10;
+constexpr int PIN_SPI_MOSI    = 11;
+constexpr int PIN_SPI_SCK     = 12;
+constexpr int PIN_SPI_MISO    = 13;
+
+// --- Video Ring (ESP-NOW -> USB "CYU2") ---
 constexpr size_t RING_SLOTS = 48;
 constexpr size_t SLOT_MAX_BYTES =
  bridge::USB_VIDEO_HEADER_BYTES + 12 + bridge::CYMPLE_UDP_MAX_PAYLOAD + bridge::USB_VIDEO_TRAILER_BYTES;
@@ -26,14 +47,53 @@ static portMUX_TYPE ringMux = portMUX_INITIALIZER_UNLOCKED;
 static volatile size_t ringHead = 0;
 static volatile size_t ringTail = 0;
 
+// --- Tracking Ring (SPI2 Slave -> USB "CYT2") ---
+constexpr size_t SLIME_RING_SLOTS = 24;
+constexpr size_t SLIME_SLOT_MAX_BYTES =
+ bridge::USB_TRACKING_HEADER_BYTES +
+ slime_spi::MAX_SAMPLES_PER_FRAME * slime_spi::SAMPLE_BYTES +
+ bridge::USB_TRACKING_TRAILER_BYTES;
+
+struct SlimeSlot {
+ uint16_t totalLen = 0;
+ uint8_t buf[SLIME_SLOT_MAX_BYTES] = {};
+};
+
+static SlimeSlot slimeRing[SLIME_RING_SLOTS];
+static portMUX_TYPE slimeMux = portMUX_INITIALIZER_UNLOCKED;
+static volatile size_t slimeHead = 0;
+static volatile size_t slimeTail = 0;
+
+// --- Shared Telemetry & Control ---
 static volatile uint32_t leftPkts = 0;
 static volatile uint32_t rightPkts = 0;
 static volatile uint32_t ringDrops = 0;
 static volatile uint32_t usbDrops = 0;
 static volatile int8_t lastRssi = 0;
 
+static volatile uint32_t slimeRxFrames = 0;
+static volatile uint32_t slimeBadFrames = 0;
+static volatile uint32_t slimeDrops = 0;
+static volatile uint8_t slimePairedCount = 0;
+static volatile uint8_t slimeFrameFlags = 0;
+
+static volatile uint8_t pendingCmdSeq = 0;
+static volatile uint8_t pendingCmdId = slime_spi::CMD_NOP;
+static volatile uint8_t pendingCmdArg = 0;
+
 static TaskHandle_t usbTxTaskHandle = nullptr;
 static constexpr uint8_t BCAST_MAC[6] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
+
+static fusb302::Fusb302PdController pdCtrl(
+ PIN_I2C_SDA, PIN_I2C_SCL, PIN_PD_INT_N, PIN_VBUS_Q2_EN, PIN_VBUS_Q2_ADC);
+
+static void queueNrfCmd(uint8_t cmdId, uint8_t arg = 0) {
+ portENTER_CRITICAL(&slimeMux);
+ pendingCmdSeq = uint8_t(pendingCmdSeq + 1U);
+ pendingCmdId = cmdId;
+ pendingCmdArg = arg;
+ portEXIT_CRITICAL(&slimeMux);
+}
 
 // Single producer (Wi-Fi RX task on Core 0); ringMux guards index transitions only.
 static void onEspNowRecv(const esp_now_recv_info_t* info, const uint8_t* data, int len) {
@@ -81,7 +141,118 @@ static void onEspNowRecv(const esp_now_recv_info_t* info, const uint8_t* data, i
  }
 }
 
-// Single consumer (Core 1 prio 3): owns Serial RX/TX, DongleBeacon TX, and CYS2 stats.
+// SPI2 Slave RX task (Core 1 prio 4): lowest-latency path for nRF52840 SmolSlime frames.
+static void slimeSpiTask(void*) {
+ spi_bus_config_t buscfg = {};
+ buscfg.mosi_io_num = PIN_SPI_MOSI;
+ buscfg.miso_io_num = PIN_SPI_MISO;
+ buscfg.sclk_io_num = PIN_SPI_SCK;
+ buscfg.quadwp_io_num = -1;
+ buscfg.quadhd_io_num = -1;
+ buscfg.max_transfer_sz = int(slime_spi::FRAME_BYTES);
+
+ spi_slave_interface_config_t slvcfg = {};
+ slvcfg.spics_io_num = PIN_SPI_CS;
+ slvcfg.flags = 0;
+ slvcfg.queue_size = 2;
+ slvcfg.mode = 0; // CPOL=0, CPHA=0
+
+ if (spi_slave_initialize(SPI2_HOST, &buscfg, &slvcfg, SPI_DMA_CH_AUTO) != ESP_OK) {
+  vTaskDelete(nullptr);
+  return;
+ }
+
+ uint8_t* txBuf = static_cast<uint8_t*>(
+  heap_caps_malloc(slime_spi::FRAME_BYTES, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
+ uint8_t* rxBuf = static_cast<uint8_t*>(
+  heap_caps_malloc(slime_spi::FRAME_BYTES, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
+ if (!txBuf || !rxBuf) {
+  if (txBuf) heap_caps_free(txBuf);
+  if (rxBuf) heap_caps_free(rxBuf);
+  vTaskDelete(nullptr);
+  return;
+ }
+ memset(txBuf, 0, slime_spi::FRAME_BYTES);
+ memset(rxBuf, 0, slime_spi::FRAME_BYTES);
+
+ for (;;) {
+  uint8_t cSeq, cId, cArg;
+  portENTER_CRITICAL(&slimeMux);
+  cSeq = pendingCmdSeq;
+  cId = pendingCmdId;
+  cArg = pendingCmdArg;
+  portEXIT_CRITICAL(&slimeMux);
+
+  memset(txBuf, 0, slime_spi::CMD_BYTES);
+  slime_spi::encodeCmd(txBuf, cSeq, cId, cArg);
+
+  spi_slave_transaction_t t = {};
+  t.length = slime_spi::FRAME_BYTES * 8U;
+  t.tx_buffer = txBuf;
+  t.rx_buffer = rxBuf;
+
+  esp_err_t err = spi_slave_transmit(SPI2_HOST, &t, pdMS_TO_TICKS(100));
+  if (err != ESP_OK) {
+   continue;
+  }
+  if (t.trans_len < slime_spi::FRAME_BYTES * 8U) {
+   continue;
+  }
+  if (!slime_spi::validateFrame(rxBuf, slime_spi::FRAME_BYTES)) {
+   portENTER_CRITICAL(&slimeMux);
+   ++slimeBadFrames;
+   portEXIT_CRITICAL(&slimeMux);
+   continue;
+  }
+
+  const uint8_t count = rxBuf[5];
+  const uint8_t fflags = rxBuf[6];
+  const uint8_t paired = rxBuf[7];
+
+  portENTER_CRITICAL(&slimeMux);
+  ++slimeRxFrames;
+  slimeFrameFlags = fflags;
+  slimePairedCount = paired;
+  portEXIT_CRITICAL(&slimeMux);
+
+  if (count == 0) {
+   continue;
+  }
+
+  const uint16_t payloadLen = uint16_t(size_t(count) * slime_spi::SAMPLE_BYTES);
+  const uint8_t* samplesPtr = rxBuf + slime_spi::HEADER_BYTES;
+
+  portENTER_CRITICAL(&slimeMux);
+  size_t head = slimeHead;
+  size_t tail = slimeTail;
+  size_t next = (head + 1U) % SLIME_RING_SLOTS;
+  if (next == tail) {
+   ++slimeDrops;
+   portEXIT_CRITICAL(&slimeMux);
+   continue;
+  }
+  portEXIT_CRITICAL(&slimeMux);
+
+  SlimeSlot& slot = slimeRing[head];
+  uint8_t outFlags = uint8_t((count & 0x0FU) | ((fflags & 0x07U) << 4));
+  bridge::encodeUsbTrackingHeader(slot.buf, payloadLen, outFlags);
+  memcpy(slot.buf + bridge::USB_TRACKING_HEADER_BYTES, samplesPtr, payloadLen);
+  bridge::encodeUsbVideoTrailer(
+   slot.buf + bridge::USB_TRACKING_HEADER_BYTES + payloadLen, samplesPtr, payloadLen);
+  slot.totalLen = uint16_t(
+   bridge::USB_TRACKING_HEADER_BYTES + payloadLen + bridge::USB_TRACKING_TRAILER_BYTES);
+
+  portENTER_CRITICAL(&slimeMux);
+  slimeHead = next;
+  portEXIT_CRITICAL(&slimeMux);
+
+  if (usbTxTaskHandle) {
+   xTaskNotifyGive(usbTxTaskHandle);
+  }
+ }
+}
+
+// Single consumer (Core 1 prio 3): owns Serial RX/TX, PD state machine, DongleBeacon TX, telemetry.
 static void usbTxTask(void*) {
  uint32_t rxWin = 0;
  uint32_t lastHostPingMs = 0;
@@ -92,6 +263,7 @@ static void usbTxTask(void*) {
  bool releasing = false;
  uint32_t releaseStartMs = 0;
  uint8_t localBuf[SLOT_MAX_BYTES];
+ uint8_t slimeLocalBuf[SLIME_SLOT_MAX_BYTES];
 
  for (;;) {
   while (Serial.available() > 0) {
@@ -104,6 +276,14 @@ static void usbTxTask(void*) {
    } else if (rxWin == bridge::USB_HOST_RELEASE_MAGIC) {
     releasing = true;
     releaseStartMs = millis();
+   } else if (rxWin == bridge::USB_CMD_PAIR_START_MAGIC) {
+    queueNrfCmd(slime_spi::CMD_ENTER_PAIRING, 0);
+   } else if (rxWin == bridge::USB_CMD_PAIR_STOP_MAGIC) {
+    queueNrfCmd(slime_spi::CMD_EXIT_PAIRING, 0);
+   } else if (rxWin == bridge::USB_CMD_PD_DISABLE_MAGIC) {
+    pdCtrl.setAutoSwapEnabled(false);
+   } else if (rxWin == bridge::USB_CMD_PD_ENABLE_MAGIC) {
+    pdCtrl.setAutoSwapEnabled(true);
    } else if ((rxWin & 0x00FFFFFFU) == 0x00525943U) { // "CYR" + hex digit 0..B
     uint8_t ch = uint8_t(rxWin >> 24);
     int v = -1;
@@ -117,6 +297,9 @@ static void usbTxTask(void*) {
     }
    }
   }
+
+  // Service FUSB302BMPX PD & VBUS_Q2 ADC safety monitor (non-blocking).
+  pdCtrl.tick();
 
   uint32_t now = millis();
   bool pingFresh = (lastHostPingMs != 0) &&
@@ -176,34 +359,79 @@ static void usbTxTask(void*) {
     ++usbDrops;
     portEXIT_CRITICAL(&ringMux);
    }
+
+   fusb302::PdTelemetry pt = pdCtrl.telemetry();
+   uint8_t pdPkt[bridge::USB_PD_STATUS_PACKET_BYTES];
+   bridge::encodeUsbPdStatusPacket(
+    pdPkt, pt.state, pt.ccPin, pt.flags, pt.chipId,
+    pt.vbusMv, pt.contractMv, pt.contractMa,
+    pt.swapCount, pt.lastRxMsgType, pt.rxPktCount);
+   if (Serial.write(pdPkt, sizeof(pdPkt)) != sizeof(pdPkt)) {
+    portENTER_CRITICAL(&ringMux);
+    ++usbDrops;
+    portEXIT_CRITICAL(&ringMux);
+   }
   }
 
   bool pushedAny = false;
   bool backpressure = false;
-  constexpr unsigned MAX_DRAIN_PER_ITER = 4;
-  for (unsigned n = 0; n < MAX_DRAIN_PER_ITER; ++n) {
-   portENTER_CRITICAL(&ringMux);
-   size_t tail = ringTail;
-   size_t head = ringHead;
-   portEXIT_CRITICAL(&ringMux);
+
+  // Priority drain: tiny low-latency SmolSlime tracking packets ("CYT2") first
+  constexpr unsigned MAX_SLIME_DRAIN = 4;
+  for (unsigned n = 0; n < MAX_SLIME_DRAIN; ++n) {
+   portENTER_CRITICAL(&slimeMux);
+   size_t tail = slimeTail;
+   size_t head = slimeHead;
+   portEXIT_CRITICAL(&slimeMux);
    if (tail == head) break;
 
-   uint16_t len = ring[tail].totalLen;
-   memcpy(localBuf, ring[tail].buf, len);
+   uint16_t len = slimeRing[tail].totalLen;
+   memcpy(slimeLocalBuf, slimeRing[tail].buf, len);
 
-   portENTER_CRITICAL(&ringMux);
-   ringTail = (tail + 1U) % RING_SLOTS;
-   portEXIT_CRITICAL(&ringMux);
+   portENTER_CRITICAL(&slimeMux);
+   slimeTail = (tail + 1U) % SLIME_RING_SLOTS;
+   portEXIT_CRITICAL(&slimeMux);
 
    pushedAny = true;
    if (hostActive) {
-    size_t wr = Serial.write(localBuf, len);
+    size_t wr = Serial.write(slimeLocalBuf, len);
     if (wr != len) {
      portENTER_CRITICAL(&ringMux);
      ++usbDrops;
      portEXIT_CRITICAL(&ringMux);
      backpressure = true;
      break;
+    }
+   }
+  }
+
+  // Drain eye-tracking video packets ("CYU2")
+  constexpr unsigned MAX_DRAIN_PER_ITER = 4;
+  if (!backpressure) {
+   for (unsigned n = 0; n < MAX_DRAIN_PER_ITER; ++n) {
+    portENTER_CRITICAL(&ringMux);
+    size_t tail = ringTail;
+    size_t head = ringHead;
+    portEXIT_CRITICAL(&ringMux);
+    if (tail == head) break;
+
+    uint16_t len = ring[tail].totalLen;
+    memcpy(localBuf, ring[tail].buf, len);
+
+    portENTER_CRITICAL(&ringMux);
+    ringTail = (tail + 1U) % RING_SLOTS;
+    portEXIT_CRITICAL(&ringMux);
+
+    pushedAny = true;
+    if (hostActive) {
+     size_t wr = Serial.write(localBuf, len);
+     if (wr != len) {
+      portENTER_CRITICAL(&ringMux);
+      ++usbDrops;
+      portEXIT_CRITICAL(&ringMux);
+      backpressure = true;
+      break;
+     }
     }
    }
   }
@@ -221,6 +449,10 @@ static void usbTxTask(void*) {
 } // namespace
 
 void setup() {
+ // Safety first: keep VBUS_Q2 OFF and nRF52840 RESET released before USB/Wi-Fi init.
+ pinMode(PIN_NRF_RST, INPUT_PULLUP);
+ pdCtrl.begin();
+
  esp_log_level_set("*", ESP_LOG_NONE);
  Serial.enableReboot(false);
  Serial.setDebugOutput(false);
@@ -248,7 +480,8 @@ void setup() {
   esp_now_add_peer(&peer);
  }
 
- xTaskCreatePinnedToCore(usbTxTask, "s3-usb-tx", 6144, nullptr, 3, &usbTxTaskHandle, 1);
+ xTaskCreatePinnedToCore(usbTxTask, "s3-usb-tx", 8192, nullptr, 3, &usbTxTaskHandle, 1);
+ xTaskCreatePinnedToCore(slimeSpiTask, "slime-spi-rx", 4096, nullptr, 4, nullptr, 1);
 
  if (espNowOk) {
   esp_now_register_recv_cb(onEspNowRecv);

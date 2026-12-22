@@ -24,7 +24,7 @@
 | `GPIO2` 双眼硬件同步线（可选） | **🟡 仅软件实现 / 未完成双板验收** | 不接也能无线同步 |
 | `hardware/` PD Hub `v0.4 RC1` 四层 PCB | **❌ 未实物验证**（仅 DRC 0/0/0） | **新手先别打样** |
 | `enclosure/` `v0.4` 3D 打印散热外壳 | **❌ 未实物验证**（仅 STL 检查） | **新手先别打印** |
-| 边充边用（`FUSB302`）& 全追 SPI 转发固件 | **🚧 尚未实现 (WIP)** | 等待后续更新 |
+| PD Hub 软件栈（`FUSB302` `5V/3A` + `nRF52840` SPI 全追 + `SlimeUdpRelay`） | **🟡 已写完并编译/单测通过** | 未在 PD Hub 实体板与头显上电联调（Zephyr 真 ESB 需 NCS 编译） |
 
 ---
 
@@ -60,6 +60,7 @@
   - [左眼_ESP32-CAM_无线OTA升级包.bin](https://github.com/skyslight1/cymple-bridge-pdhub/releases/download/v0.4-rc1/left-esp32cam-ota.bin)
   - [右眼_ESP32-CAM_无线OTA升级包.bin](https://github.com/skyslight1/cymple-bridge-pdhub/releases/download/v0.4-rc1/right-esp32cam-ota.bin)
   - [接收棒_ESP32-S3_应用升级包.bin](https://github.com/skyslight1/cymple-bridge-pdhub/releases/download/v0.4-rc1/dongle-esp32s3-app.bin)
+  - [全追接收端_nRF52840_SPI桥接_DFU包.zip](https://github.com/skyslight1/cymple-bridge-pdhub/releases/download/v0.4-rc1/nrf52840-slime-spi-dfu.zip)（仅 PD Hub `v0.4` 扩展用，**未实板联调**）
 - 查看全部附件与 SHA-256 校验值：[v0.4-rc1 Release 页面](https://github.com/skyslight1/cymple-bridge-pdhub/releases/tag/v0.4-rc1)
 
 </details>

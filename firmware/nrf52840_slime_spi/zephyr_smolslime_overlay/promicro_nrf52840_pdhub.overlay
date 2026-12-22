@@ -1,0 +1,47 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Devicetree overlay for upstream SlimeVR-Tracker-nRF-Receiver (Zephyr / NCS)
+// Maps PD Hub v0.4 pins: SCK=P0.02, MOSI=P1.15, MISO=P1.13, CS=P1.11, J_PAIR=P0.06
+// Uses spi2 (NRF_SPIM2) to avoid nRF52840 SPIM3 errata #193/#195/#198.
+
+/ {
+	aliases {
+		pdhub-spi = &spi2;
+		sw0 = &pdhub_pair_btn;
+	};
+
+	pdhub_buttons {
+		compatible = "gpio-keys";
+		pdhub_pair_btn: button_0 {
+			gpios = <&gpio0 6 (GPIO_PULL_UP | GPIO_ACTIVE_LOW)>;
+			label = "PD Hub J_PAIR";
+		};
+	};
+};
+
+&pinctrl {
+	spi2_pdhub_default: spi2_pdhub_default {
+		group1 {
+			psels = <NRF_PSEL(SPIM_SCK, 0, 2)>,
+				<NRF_PSEL(SPIM_MOSI, 1, 15)>,
+				<NRF_PSEL(SPIM_MISO, 1, 13)>;
+		};
+	};
+
+	spi2_pdhub_sleep: spi2_pdhub_sleep {
+		group1 {
+			psels = <NRF_PSEL(SPIM_SCK, 0, 2)>,
+				<NRF_PSEL(SPIM_MOSI, 1, 15)>,
+				<NRF_PSEL(SPIM_MISO, 1, 13)>;
+			low-power-enable;
+		};
+	};
+};
+
+&spi2 {
+	compatible = "nordic,nrf-spim";
+	status = "okay";
+	pinctrl-0 = <&spi2_pdhub_default>;
+	pinctrl-1 = <&spi2_pdhub_sleep>;
+	pinctrl-names = "default", "sleep";
+	cs-gpios = <&gpio1 11 GPIO_ACTIVE_LOW>;
+};

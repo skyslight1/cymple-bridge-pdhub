@@ -24,7 +24,7 @@
 | `GPIO2` 双眼硬件同步线（可选） | **🟡 仅软件实现 / 未完成双板验收** | 不接也能无线同步 |
 | `hardware/` PD Hub `v0.4 RC1` 四层 PCB | **❌ 未实物验证**（仅 DRC 0/0/0） | **新手先别打样** |
 | `enclosure/` `v0.4` 3D 打印散热外壳 | **❌ 未实物验证**（仅 STL 检查） | **新手先别打印** |
-| 边充边用（`FUSB302`）& 全追 SPI 转发固件 | **🚧 尚未实现 (WIP)** | 等待后续更新 |
+| PD Hub 软件栈（`FUSB302` `5V/3A` + `nRF52840` SPI 全追 + `SlimeUdpRelay`） | **🟡 已写完并编译/单测通过** | 未在 PD Hub 实体板与头显上电联调（Zephyr 真 ESB 需 NCS 编译） |
 
 ---
 
@@ -60,6 +60,7 @@
   - [左眼_ESP32-CAM_无线OTA升级包.bin](https://github.com/skyslight1/cymple-bridge-pdhub/releases/download/v0.4-rc1/left-esp32cam-ota.bin)
   - [右眼_ESP32-CAM_无线OTA升级包.bin](https://github.com/skyslight1/cymple-bridge-pdhub/releases/download/v0.4-rc1/right-esp32cam-ota.bin)
   - [接收棒_ESP32-S3_应用升级包.bin](https://github.com/skyslight1/cymple-bridge-pdhub/releases/download/v0.4-rc1/dongle-esp32s3-app.bin)
+  - [全追接收端_nRF52840_SPI桥接_DFU包.zip](https://github.com/skyslight1/cymple-bridge-pdhub/releases/download/v0.4-rc1/nrf52840-slime-spi-dfu.zip)（仅 PD Hub `v0.4` 扩展用，**未实板联调**）
 - 查看全部附件与 SHA-256 校验值：[v0.4-rc1 Release 页面](https://github.com/skyslight1/cymple-bridge-pdhub/releases/tag/v0.4-rc1)
 
 </details>
@@ -201,8 +202,8 @@
 
 | 目录 | 内容说明 |
 |---|---|
-| [`firmware/`](firmware/) | ESP32-CAM 左右眼固件（`left/`、`right/`）、`dongle_s3/` 接收棒、共享协议与无线/同步核心（`common/`）及构建脚本 `build.py` |
-| [`android/`](android/) | Quest 中继 APK 源码（`org.cymple.ch347bridge`，含 `EspNowUsbTransport`、`EspNowUsbFramer`、`CympleUdpRelay`） |
+| [`firmware/`](firmware/) | ESP32-CAM 左右眼固件（`left/`、`right/`）、`dongle_s3/`（含 `fusb302_pd.hpp` 与 SPI2 DMA）、`nrf52840_slime_spi/`（含 Zephyr overlay）、共享协议（`common/`）及构建脚本 |
+| [`android/`](android/) | Quest 中继 APK 源码（`org.cymple.ch347bridge`，含 `EspNowUsbTransport`、`EspNowUsbFramer`、`SlimeUdpRelay`） |
 | [`pc/`](pc/) | PC 端桥接工具与 `s3_usb_to_cymple.py`（**仅可选调试用**，Quest 2 正常使用无需运行任何 PC 脚本） |
 | [`protocol_tests/`](protocol_tests/) | 跨语言协议测试与原创合成 `tiny.jpg` 测试向量 |
 | [`tools/`](tools/) | 自动化验证脚本 `verify.py`、**Windows 全合一工具源码（[`tools/flash_tool/`](tools/flash_tool/)）** 及驱动辅助脚本 |
