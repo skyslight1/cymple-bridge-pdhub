@@ -17,8 +17,8 @@
 | PC 端串口直连联调脚本 `pc/s3_usb_to_cymple.py` | `🟡 已编写 / 需按本机串口联调` | 仅作为无 Quest 时的开发/调速率备用脚本 |
 | **PD Hub `v0.4 RC1` 四层 PCB（`hardware/`）** | `❌ 未实物验证` | EasyEDA Pro 已通过 `DRC 0 错误 / 0 警告 / 0 未布线`，**尚未打样、焊接、上电实测**；下单前务必完成下文核对项 |
 | **`v0.4` 3D 打印散热外壳（`enclosure/`）** | `❌ 未实物验证` | STL 网格已通过 `non_manifold = 0, open_edges = 0`，**尚未实物打印与装机试配** |
-| **`FUSB302BMPX` `PR_SWAP`（Quest 2 边充边用）固件** | `🟡 已写完并编译通过 / 未实板联调` | 已实现 `firmware/dongle_s3/fusb302_pd.hpp`（`I2C 0x22`，上电默认拉低 `GPIO7`，`PR_SWAP` → `5V/3A`、拒绝 `DR_SWAP`、OVP/UVP 与拔出断电），随 `dongle_s3` 编译通过（Flash `49%`，RAM `45%`），待实板与 Quest 2 联调 |
-| **`nRF52840 ↔ ESP32-S3` SPI2 全追数据转发固件** | `🟡 已写完并编译/单测通过 / 未实板联调` | 已实现 `128 B` DMA `CSL1`/`CSC1` 协议、`dongle_s3` `SPI2` 从机、`nrf52840_slime_spi` PlatformIO 固件（`NRF_SPIM2` `4 MHz`，支持 `t` 开启 `10×100 Hz` 合成测试流）、Android `SlimeUdpRelay`（每 tracker 独立 socket 发 `UDP 6969`）、PC 脚本双路转发（`--pair`/`--pd-off`）；另有 `zephyr_smolslime_overlay/` 需在 Zephyr/NCS 环境编译真 ESB |
+| **`FUSB302BMPX` `PR_SWAP`（Quest 2 边充边用）固件** | `🟡 已过独立审查修复并编译通过 / 未实板联调` | 已实现 `firmware/dongle_s3/fusb302_pd.hpp` 并合入 B2/B3 等审查修复（修正 `CONTROL0` 位域、非阻塞 `PR_SWAP` 状态机、`OVP 5.8V` 接近 `F1 6V` 上限首测建议 `--pd-off`），随 `dongle_s3` 编译通过（Flash `49%`，RAM `45%`） |
+| **`nRF52840 ↔ ESP32-S3` SPI2 全追数据转发固件** | `🟡 已过独立审查修复并编译/单测通过 / 未实板联调` | 已合入 B1/B4–B8 及 W1–W12 修复（ping-pong DMA、ISR 安全 `K_MSGQ`、`PACKET_PING_PONG` 长度、`CMD_QUEUE` + `ioLock`、`DRIVE_S0S1` 等）；`zephyr_smolslime_overlay/` 未经 Zephyr/NCS 真实编译（合入时请核对 `spi_cfg.cs.delay` 弃用情况） |
 
 ---
 

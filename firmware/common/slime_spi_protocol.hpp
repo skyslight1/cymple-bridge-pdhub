@@ -68,7 +68,8 @@ struct __attribute__((packed)) SpiFrame {
  uint8_t  pairedCount;
  uint32_t seq;
  TrackerSample samples[MAX_SAMPLES_PER_FRAME];
- uint16_t reserved;
+ uint8_t  ackCmdSeq;  // echoed last executed CSC1 cmdSeq from nRF52840
+ uint8_t  reserved;
  uint16_t fletcher16; // LE fletcher16 over bytes [0..125]
 };
 static_assert(sizeof(SpiFrame) == FRAME_BYTES, "SpiFrame must be 128 bytes");

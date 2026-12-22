@@ -65,7 +65,7 @@ static inline void pinConfigOutput(uint32_t pin, bool high) {
   (GPIO_PIN_CNF_DIR_Output << GPIO_PIN_CNF_DIR_Pos) |
   (GPIO_PIN_CNF_INPUT_Disconnect << GPIO_PIN_CNF_INPUT_Pos) |
   (GPIO_PIN_CNF_PULL_Disabled << GPIO_PIN_CNF_PULL_Pos) |
-  (GPIO_PIN_CNF_DRIVE_H0H1 << GPIO_PIN_CNF_DRIVE_Pos) |
+  (GPIO_PIN_CNF_DRIVE_S0S1 << GPIO_PIN_CNF_DRIVE_Pos) | // Standard drive reduces 2.4GHz RF desense on LF pins
   (GPIO_PIN_CNF_SENSE_Disabled << GPIO_PIN_CNF_SENSE_Pos);
 }
 
@@ -108,12 +108,14 @@ static void spim2Init() {
   (SPIM_CONFIG_ORDER_MsbFirst << SPIM_CONFIG_ORDER_Pos) |
   (SPIM_CONFIG_CPHA_Leading << SPIM_CONFIG_CPHA_Pos) |
   (SPIM_CONFIG_CPOL_ActiveHigh << SPIM_CONFIG_CPOL_Pos); // Mode 0
+ NRF_SPIM2->TXD.LIST = 0;
+ NRF_SPIM2->RXD.LIST = 0;
  NRF_SPIM2->ORC = 0x00;
  NRF_SPIM2->ENABLE = (SPIM_ENABLE_ENABLE_Enabled << SPIM_ENABLE_ENABLE_Pos);
 }
 
 static void handleS3Cmd(const slime_spi::SpiCmd& cmd) {
- if (cmd.cmdSeq == s_lastCmdSeq) return;
+ if (cmd.cmdSeq == 0 || cmd.cmdSeq == s_lastCmdSeq) return;
  s_lastCmdSeq = cmd.cmdSeq;
  ++s_rxCmds;
  switch (cmd.cmdId) {
@@ -141,6 +143,7 @@ static void spim2TransferFrame(uint8_t count) {
   (s_synthMode ? slime_spi::FRAME_FLAG_SYNTH_TEST : 0U));
  frame->pairedCount = s_synthMode ? 10 : s_pairedCount;
  frame->seq = s_frameSeq++;
+ frame->ackCmdSeq = s_lastCmdSeq;
  for (uint8_t i = 0; i < count; ++i) {
   frame->samples[i] = s_batch[i];
  }
@@ -152,20 +155,28 @@ static void spim2TransferFrame(uint8_t count) {
  NRF_SPIM2->RXD.PTR    = reinterpret_cast<uint32_t>(s_rxBuf);
  NRF_SPIM2->RXD.MAXCNT = slime_spi::FRAME_BYTES;
  NRF_SPIM2->EVENTS_END = 0;
+ NRF_SPIM2->EVENTS_STOPPED = 0;
 
  csAssert(true);
- // Tiny setup margin for ESP32-S3 SPI slave CS edge detect (~2 us)
- delayMicroseconds(2);
+ // Safe setup margin for ESP32-S3 SPI slave CS edge detect (~12 us)
+ delayMicroseconds(12);
  NRF_SPIM2->TASKS_START = 1;
  uint32_t startUs = micros();
+ bool timedOut = false;
  while (!NRF_SPIM2->EVENTS_END) {
   if (uint32_t(micros() - startUs) > 5000U) {
+   timedOut = true;
    NRF_SPIM2->TASKS_STOP = 1;
+   uint32_t stopUs = micros();
+   while (!NRF_SPIM2->EVENTS_STOPPED && uint32_t(micros() - stopUs) < 1000U) {}
    break;
   }
  }
- delayMicroseconds(1);
+ delayMicroseconds(2);
  csAssert(false);
+ if (timedOut) {
+  return;
+ }
  ++s_txFrames;
 
  slime_spi::SpiCmd cmd = {};

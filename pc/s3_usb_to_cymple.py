@@ -108,8 +108,9 @@ class SlimeServerForwarder:
             while True:
                 try:
                     data, src = s.recvfrom(128)
-                    if len(data) >= 16 and struct.unpack_from(">I", data, 0)[0] == 10:
-                        s.sendto(data, src)  # Ping/Pong echo
+                    # SlimeVR PACKET_PING_PONG (ID 10) is 8 bytes: int32 packetType=10 + int32 pingId (fixes audit B6)
+                    if len(data) >= 8 and struct.unpack_from(">I", data, 0)[0] == 10:
+                        s.sendto(data, src)
                 except BlockingIOError:
                     break
                 except OSError:
@@ -125,7 +126,8 @@ class SlimeServerForwarder:
         dst = (self.target_ip, self.port)
         s = self._sock(tid)
         try:
-            if now - self.last_hs.get(tid, 0.0) >= 3.0:
+            prev_hs = self.last_hs.get(tid)
+            if prev_hs is None or (now - prev_hs) >= 3.0:
                 self.last_hs[tid] = now
                 s.sendto(encode_slime_handshake(tid, imu), dst)
                 s.sendto(encode_slime_sensor_info(self._next_seq(tid), sid, imu), dst)
@@ -148,7 +150,8 @@ class SlimeServerForwarder:
                     encode_slime_accel(self._next_seq(tid), sid, ax_i / 100.0, ay_i / 100.0, az_i / 100.0),
                     dst,
                 )
-            if (flags & 0x04) and (now - self.last_batt.get(tid, 0.0) >= 5.0):
+            prev_batt = self.last_batt.get(tid)
+            if (flags & 0x04) and (prev_batt is None or (now - prev_batt) >= 5.0):
                 self.last_batt[tid] = now
                 pct = max(0.0, min(1.0, batt_pct / 100.0))
                 s.sendto(encode_slime_battery(self._next_seq(tid), batt_mv / 1000.0, pct), dst)
@@ -293,9 +296,10 @@ def main():
     ap.add_argument("--pc-ip", default="127.0.0.1", help="Target PC IP for Cymple UDP 23303 / SlimeVR 6969")
     ap.add_argument("--force-direct", action="store_true", help="Skip 23302 heartbeat and push directly to --pc-ip:23303")
     ap.add_argument("--slime-port", type=int, default=6969, help="SlimeVR Server UDP port (0 disables)")
+    ap.add_argument("--slime-ip", default="", help="Explicit SlimeVR Server IP (defaults to --pc-ip)")
     ap.add_argument("--rate", type=int, default=0, help="ESP-NOW PHY rate override (0=auto, 1..5=11G 6..36M, 6..11=MCS0..4)")
     ap.add_argument("--pair", action="store_true", help="Send CYQ2 on connect to enter SmolSlime pairing mode")
-    ap.add_argument("--pd-off", action="store_true", help="Send CYP0 on connect to keep Quest2 VBUS_Q2 disabled")
+    ap.add_argument("--pd-off", action="store_true", help="Send CYP0 and confirm via CYP2 that VBUS_Q2 stays disabled")
     args = ap.parse_args()
     if args.rate < 0 or args.rate > 11:
         raise SystemExit("--rate must be between 0 and 11")
@@ -304,12 +308,16 @@ def main():
     ser, is_pyserial = open_serial(args.port)
     hb_sock = None
     tx_sock = None
-    slime = SlimeServerForwarder(args.pc_ip if args.force_direct else None, args.slime_port) if args.slime_port > 0 else None
+    slime_init_ip = args.slime_ip.strip() or args.pc_ip
+    slime_manual = bool(args.slime_ip.strip() or args.force_direct)
+    slime = SlimeServerForwarder(slime_init_ip if args.slime_port > 0 else None, args.slime_port) if args.slime_port > 0 else None
 
     buf = bytearray()
     peer = args.pc_ip if args.force_direct else None
     last_hb = 0.0
     last_ping = 0.0
+    last_pd_off_tx = 0.0
+    pd_off_confirmed = not args.pd_off
     last_log = time.monotonic()
     pkts_l = 0
     pkts_r = 0
@@ -318,14 +326,15 @@ def main():
     pd_txt = "pd=none"
 
     print(
-        f"Listening on {args.port}; force_direct={args.force_direct} target={args.pc_ip}:23303 slime_port={args.slime_port}",
+        f"Listening on {args.port}; force_direct={args.force_direct} target={args.pc_ip}:23303 slime={slime_init_ip}:{args.slime_port}",
         flush=True,
     )
     try:
-        if args.pd_off:
-            ser.write(b"CYP0")
         if args.pair:
-            ser.write(b"CYQ2")
+            try:
+                ser.write(b"CYQ2")
+            except OSError as e:
+                print(f"USB pair cmd error: {e}", flush=True)
         if not args.force_direct:
             hb_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             hb_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -341,6 +350,14 @@ def main():
                     print(f"USB ping error: {e}", flush=True)
                 last_ping = now
 
+            # Re-send CYP0 every 500 ms until CYP2 telemetry confirms auto-swap disabled (fixes audit W10)
+            if not pd_off_confirmed and (now - last_pd_off_tx) >= 0.5:
+                try:
+                    ser.write(b"CYP0")
+                except OSError as e:
+                    print(f"USB CYP0 error: {e}", flush=True)
+                last_pd_off_tx = now
+
             if hb_sock is not None:
                 while True:
                     try:
@@ -349,13 +366,15 @@ def main():
                             if peer != src[0]:
                                 print(f"Cymple heartbeat from {src[0]}", flush=True)
                             peer = src[0]
-                            if slime is not None:
+                            if slime is not None and not slime_manual:
                                 slime.set_target(peer)
                             last_hb = now
                     except BlockingIOError:
                         break
                 if peer and (now - last_hb) >= 5.0:
                     peer = None
+                    if slime is not None and not slime_manual:
+                        slime.target_ip = None
 
             if slime is not None:
                 slime.poll_rx()
@@ -470,14 +489,24 @@ def main():
                         "<BBBBHHHBBH", buf, 4
                     )
                     del buf[:20]
+                    if not pd_off_confirmed and (st == 7 or (fl & 0x08) == 0 or st == 0):
+                        pd_off_confirmed = True
+                        print("Confirmed CYP0: VBUS_Q2 auto-swap disabled", flush=True)
+                    faults = ""
+                    if fl & 0x10:
+                        faults += ",OVP"
+                    if fl & 0x20:
+                        faults += ",UVP"
+                    if (fl & 0x08) == 0:
+                        faults += ",DIS"
                     pd_txt = (
                         f"pd({PD_STATE_NAMES.get(st, st)},v={vbus_mv}mV,cc={cc},"
-                        f"{c_mv}mV/{c_ma}mA,sw={swaps},id=0x{cid:02X},fl=0x{fl:02X})"
+                        f"{c_mv}mV/{c_ma}mA,sw={swaps},id=0x{cid:02X},fl=0x{fl:02X}{faults})"
                     )
 
             if now - last_log >= 2.0:
                 slime_txt = (
-                    f"T={slime.sent_samples}({len(slime.sockets)})" if slime is not None else "T=off"
+                    f"T={slime.sent_samples}({len(slime.sockets)},err={slime.tx_errors})" if slime is not None else "T=off"
                 )
                 print(
                     f"relay L={pkts_l} R={pkts_r} {slime_txt} err={tx_errors} peer={peer or 'waiting_23302'} {stats_txt} {pd_txt}",
@@ -487,6 +516,10 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
+        try:
+            ser.write(b"CYW2")
+        except Exception:
+            pass
         ser.close()
         if hb_sock is not None:
             hb_sock.close()

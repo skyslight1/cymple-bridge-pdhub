@@ -6,6 +6,7 @@ import java.net.*;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
+import java.util.concurrent.atomic.AtomicIntegerArray;
 import java.util.function.Consumer;
 
 /**
@@ -15,6 +16,7 @@ import java.util.function.Consumer;
 public final class SlimeUdpRelay implements AutoCloseable {
  public static final int SLIME_PORT = 6969;
  public static final int MAX_TRACKERS = 16;
+ public static final int MAX_SENSORS = 2;
 
  public static final int PKT_HANDSHAKE    = 3;
  public static final int PKT_ACCEL        = 4;
@@ -25,27 +27,29 @@ public final class SlimeUdpRelay implements AutoCloseable {
 
  private static final byte[] FW_NAME = "SmolSlime-PDHub-v0.4".getBytes(StandardCharsets.UTF_8);
 
- private final String manualHost;
  private final Consumer<String> log;
  private volatile boolean stopped;
  private volatile InetAddress serverAddr;
+ private volatile InetAddress broadcastAddr;
  private final DatagramSocket[] sockets = new DatagramSocket[MAX_TRACKERS];
  private final long[] pktSeq = new long[MAX_TRACKERS];
  private final long[] lastHandshakeMs = new long[MAX_TRACKERS];
  private final long[] lastBattMs = new long[MAX_TRACKERS];
- private final boolean[] handshaken = new boolean[MAX_TRACKERS];
- private final int[] lastImu = new int[MAX_TRACKERS];
+ private final AtomicIntegerArray handshaken = new AtomicIntegerArray(MAX_TRACKERS);
+ private final int[][] lastImu = new int[MAX_TRACKERS][MAX_SENSORS];
+ private final boolean[][] sensorInfoSent = new boolean[MAX_TRACKERS][MAX_SENSORS];
 
  public volatile long sentSamples;
  public volatile long sendErrors;
 
  public SlimeUdpRelay(String manualHost, Consumer<String> log) {
-  this.manualHost = manualHost == null ? "" : manualHost.trim();
   this.log = log == null ? s -> {} : log;
-  if (!this.manualHost.isEmpty()) {
-   try {
-    this.serverAddr = InetAddress.getByName(this.manualHost);
-   } catch (Exception ignored) {}
+  try {
+   this.broadcastAddr = InetAddress.getByName("255.255.255.255");
+  } catch (Exception ignored) {}
+  String h = manualHost == null ? "" : manualHost.trim();
+  if (!h.isEmpty()) {
+   setServerHost(h);
   }
  }
 
@@ -57,12 +61,15 @@ public final class SlimeUdpRelay implements AutoCloseable {
    serverAddr = a;
    if (prev == null || !prev.equals(a)) {
     log.accept("SLIME_TARGET " + a.getHostAddress() + ":" + SLIME_PORT);
-    for (int i = 0; i < MAX_TRACKERS; i++) handshaken[i] = false;
+    for (int i = 0; i < MAX_TRACKERS; i++) {
+     handshaken.set(i, 0);
+     for (int s = 0; s < MAX_SENSORS; s++) sensorInfoSent[i][s] = false;
+    }
    }
   } catch (Exception ignored) {}
  }
 
- public int activeTrackerCount() {
+ public synchronized int activeTrackerCount() {
   int n = 0;
   for (int i = 0; i < MAX_TRACKERS; i++) {
    if (sockets[i] != null) n++;
@@ -140,8 +147,10 @@ public final class SlimeUdpRelay implements AutoCloseable {
  }
 
  private synchronized DatagramSocket ensureSocket(final int id) throws IOException {
+  if (stopped) throw new IOException("CLOSED");
   if (sockets[id] != null) return sockets[id];
   final DatagramSocket ds = new DatagramSocket();
+  ds.setBroadcast(true);
   ds.setSoTimeout(200);
   sockets[id] = ds;
   Thread rx = new Thread(() -> rxLoop(id, ds), "slime-rx-" + id);
@@ -159,12 +168,16 @@ public final class SlimeUdpRelay implements AutoCloseable {
     ds.receive(dp);
     int len = dp.getLength();
     if (len >= 13 && buf[0] == PKT_HANDSHAKE && buf[1] == 'H' && buf[2] == 'e' && buf[3] == 'y') {
-     handshaken[id] = true;
-     if (serverAddr == null) serverAddr = dp.getAddress();
-    } else if (len >= 16) {
+     handshaken.set(id, 1);
+     if (serverAddr == null) {
+      InetAddress found = dp.getAddress();
+      serverAddr = found;
+      log.accept("SLIME_DISCOVERED " + found.getHostAddress() + ":" + SLIME_PORT);
+     }
+    } else if (len >= 8) {
+     // SlimeVR PACKET_PING_PONG (ID 10) is 8 bytes: int32 packetType=10 + int32 pingId (fixes audit B6)
      int ptype = ((buf[0] & 0xff) << 24) | ((buf[1] & 0xff) << 16) | ((buf[2] & 0xff) << 8) | (buf[3] & 0xff);
      if (ptype == PKT_PING_PONG) {
-      // Echo ping back immediately for low RTT readout in SlimeVR Server
       DatagramPacket echo = new DatagramPacket(buf, len, dp.getAddress(), dp.getPort());
       ds.send(echo);
      }
@@ -179,29 +192,43 @@ public final class SlimeUdpRelay implements AutoCloseable {
  public void sendSample(EspNowUsbFramer.TrackerSample s) {
   if (stopped || s == null) return;
   int id = s.trackerId;
-  if (id < 0 || id >= MAX_TRACKERS) return;
-  InetAddress dst = serverAddr;
-  if (dst == null) return;
+  int sid = s.sensorId;
+  if (id < 0 || id >= MAX_TRACKERS || sid < 0 || sid >= MAX_SENSORS) return;
 
   try {
    DatagramSocket ds = ensureSocket(id);
    long nowMs = System.nanoTime() / 1_000_000L;
-   if (!handshaken[id] || (nowMs - lastHandshakeMs[id]) >= 3000L || lastImu[id] != s.imuType) {
+   InetAddress dst = serverAddr;
+   if (dst == null) {
+    // Auto-discover SlimeVR Server via broadcast handshake when Cymple PC isn't running (fixes audit W9)
+    if (broadcastAddr != null && (nowMs - lastHandshakeMs[id]) >= 3000L) {
+     lastHandshakeMs[id] = nowMs;
+     byte[] hs = encodeHandshake(id, s.imuType);
+     ds.send(new DatagramPacket(hs, hs.length, broadcastAddr, SLIME_PORT));
+    }
+    return;
+   }
+
+   if (handshaken.get(id) == 0 || (nowMs - lastHandshakeMs[id]) >= 3000L) {
     lastHandshakeMs[id] = nowMs;
-    lastImu[id] = s.imuType;
     byte[] hs = encodeHandshake(id, s.imuType);
     ds.send(new DatagramPacket(hs, hs.length, dst, SLIME_PORT));
-    byte[] si = encodeSensorInfo(++pktSeq[id], s.sensorId, s.imuType);
+    for (int k = 0; k < MAX_SENSORS; k++) sensorInfoSent[id][k] = false;
+   }
+   if (!sensorInfoSent[id][sid] || lastImu[id][sid] != s.imuType) {
+    sensorInfoSent[id][sid] = true;
+    lastImu[id][sid] = s.imuType;
+    byte[] si = encodeSensorInfo(++pktSeq[id], sid, s.imuType);
     ds.send(new DatagramPacket(si, si.length, dst, SLIME_PORT));
    }
 
    if ((s.flags & 0x01) != 0) {
-    byte[] rot = encodeRotation(++pktSeq[id], s.sensorId, s.qx, s.qy, s.qz, s.qw, s.accuracy);
+    byte[] rot = encodeRotation(++pktSeq[id], sid, s.qx, s.qy, s.qz, s.qw, s.accuracy);
     ds.send(new DatagramPacket(rot, rot.length, dst, SLIME_PORT));
     sentSamples++;
    }
    if ((s.flags & 0x02) != 0) {
-    byte[] acc = encodeAccel(++pktSeq[id], s.sensorId, s.ax, s.ay, s.az);
+    byte[] acc = encodeAccel(++pktSeq[id], sid, s.ax, s.ay, s.az);
     ds.send(new DatagramPacket(acc, acc.length, dst, SLIME_PORT));
    }
    if ((s.flags & 0x04) != 0 && (nowMs - lastBattMs[id]) >= 5000L) {
@@ -217,7 +244,7 @@ public final class SlimeUdpRelay implements AutoCloseable {
  }
 
  @Override
- public void close() {
+ public synchronized void close() {
   stopped = true;
   for (int i = 0; i < MAX_TRACKERS; i++) {
    DatagramSocket ds = sockets[i];

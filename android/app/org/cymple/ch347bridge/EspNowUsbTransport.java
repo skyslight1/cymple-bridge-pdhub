@@ -19,6 +19,7 @@ public final class EspNowUsbTransport implements Closeable {
  private final UsbEndpoint inEp;
  private final UsbEndpoint outEp;
  private final AtomicBoolean closed = new AtomicBoolean(false);
+ private final Object ioLock = new Object();
 
  private UsbRequest rxReq;
  private ByteBuffer rxBuf;
@@ -142,23 +143,33 @@ public final class EspNowUsbTransport implements Closeable {
  }
 
  public boolean sendCommand(byte[] cmd4) {
-  if (closed.get() || cmd4 == null || cmd4.length == 0) return false;
-  return connection.bulkTransfer(outEp, cmd4, cmd4.length, 40) == cmd4.length;
+  if (cmd4 == null || cmd4.length == 0) return false;
+  synchronized (ioLock) {
+   if (closed.get()) return false;
+   return connection.bulkTransfer(outEp, cmd4, cmd4.length, 40) == cmd4.length;
+  }
  }
 
  @Override
  public void close() {
-  if (closed.compareAndSet(false, true)) {
-   connection.close();
+  synchronized (ioLock) {
+   if (closed.compareAndSet(false, true)) {
+    if (rxReq != null) {
+     try { rxReq.cancel(); } catch (Exception ignored) {}
+    }
+    connection.close();
+   }
   }
  }
 
  public void releaseReadResources() {
-  if (rxReq != null) {
-   rxReq.close();
-   rxReq = null;
+  synchronized (ioLock) {
+   if (rxReq != null) {
+    rxReq.close();
+    rxReq = null;
+   }
+   rxPending = null;
+   rxBuf = null;
   }
-  rxPending = null;
-  rxBuf = null;
  }
 }

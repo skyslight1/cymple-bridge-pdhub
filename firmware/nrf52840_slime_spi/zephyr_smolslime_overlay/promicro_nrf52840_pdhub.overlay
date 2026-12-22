@@ -37,6 +37,11 @@
 	};
 };
 
+/* Disable uart0 on P0.06/P0.08 to prevent conflict with J_PAIR button on P0.06 */
+&uart0 {
+	status = "disabled";
+};
+
 &spi2 {
 	compatible = "nordic,nrf-spim";
 	status = "okay";

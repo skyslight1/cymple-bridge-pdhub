@@ -29,7 +29,8 @@
 - **板间与 USB 协议**：`firmware/common/slime_spi_protocol.hpp`（`128 B` 定长 DMA `CSL1`/`CSC1` + `Fletcher-16`）、`espnow_protocol.hpp` 扩展 `CYT2` / `CYP2` / `CYQ2/0` / `CYP0/1`。
 - **ESP32-S3 主控**：`firmware/dongle_s3/fusb302_pd.hpp`（`I2C 0x22`，上电先拉低 `GPIO7`，`PR_SWAP` → `5V/3A`，拒绝 `DR_SWAP`，OVP/UVP 与拔出断电）+ `dongle_s3.ino`（`SPI2` DMA 从机 + 双环形队列隔离）。编译通过（Flash `49%`，RAM `45%`）。
 - **nRF52840 SPI 主机**：`firmware/nrf52840_slime_spi/`（裸机 `NRF_SPIM2` `4 MHz` Mode 0 + `J_PAIR=P0.06` + `10×100 Hz` 合成流测试），另有 `zephyr_smolslime_overlay/` 供接入上游 `SlimeVR-Tracker-nRF-Receiver`。编译通过（Flash `7.5%`，RAM `3.7%`）。
-- **Quest Android & PC**：新增 `SlimeUdpRelay.java`（每 tracker 独立 socket 发 SlimeVR `UDP 6969`）、UI 配对与 PD 开关按钮、`pc/s3_usb_to_cymple.py` 双路转发与 `--pair`/`--pd-off`。`CoreTests PASS (272)` + `JAVA_PDHUB_SMOKE PASS` + `PROTOCOL_SELFTEST PASS`。**以上均待 PD Hub 实体板与 Quest 2 上电联调。**
+- **Quest Android & PC**：新增 `SlimeUdpRelay.java`（每 tracker 独立 socket 发 SlimeVR `UDP 6969`）、UI 配对与 PD 开关按钮、`pc/s3_usb_to_cymple.py` 双路转发与 `--pair`/`--pd-off`/`--slime-ip`。
+- **独立审查闭环（B1–B8 / W1–W12，2026-12-23）**：已修复 `dongle_s3` 双缓冲 ping-pong DMA 竞态、`fusb302_pd.hpp` `CONTROL0` 位域与非阻塞 `PR_SWAP` 状态机（`WAIT_GCRC` → `WAIT_VSAFE0V` → `RAMP_VBUS` → `PS_RDY`）、`slime_spi_sink.c` ISR 安全 `K_MSGQ` 与 250ms 空闲心跳、`PACKET_PING_PONG` 长度判定、`BridgeService` 后台 `CMD_QUEUE` + `ioLock` 消除主线程阻塞与 Android 12+ `startService()` 异常，以及 `MEAS_SRC_OPEN_THRESH`、`DRIVE_S0S1`、禁用 `&uart0`、`serialWriteAtomic()`、`ackCmdSeq`、`EVENTS_STOPPED` 等待、`CYP0` 遥测确认等。`CoreTests PASS (272)` + `JAVA_PDHUB_SMOKE PASS`。**以上均待 PD Hub 实体板与 Quest 2 上电联调。**
 
 ---
 
@@ -43,9 +44,9 @@
 | `left.ino.bin` | 1,152,000 B | 2026-12-17 16:39 | `d29487f01a585ed886901b9dae065a42b6b5771a7a9261716022c48f8e39c5eb` | 左眼后续无线 OTA 升级包 |
 | `right.ino.merged.bin` | 4,194,304 B | 2026-12-17 16:39 | `7a16d8161241b00bb09946a4b27ec05e72612f7afbac2f2d3a6911bb190c0788` | 右眼首次串口 0 地址刷写 |
 | `right.ino.bin` | 1,153,728 B | 2026-12-17 16:39 | `7ebff675c7dd035d74559acf2409390c21f8f2e30c68d6b5f870ddb733be3980` | 右眼后续无线 OTA 升级包 |
-| `dongle_s3.ino.merged.bin` | 4,194,304 B | 2026-12-23 01:28 | `536c88d0d035f5403667fcb02c1d08e87a0634e736bb32d8229939addfae00c9` | ESP32-S3 接收棒/PD Hub 主控首次 0 地址刷写（含 `FUSB302` PD + `SPI2` DMA） |
-| `dongle_s3.ino.bin` | 977,360 B | 2026-12-23 01:28 | `5bf156c9a2c89da1ddd59ea175511a96c07a04a642e3d54a1b1551951ebf3d67` | ESP32-S3 应用区固件（`0x10000` 更新用） |
-| `nrf52840-slime-spi-dfu.zip` | 62,008 B | 2026-12-23 01:28 | `e9411d6bb90b4744bc5a8176753417b489d0d1fc435afd9ff6c0b12646360707` | ProMicro nRF52840 `NRF_SPIM2` 桥接固件 DFU 包（未实板联调） |
-| `cymple-ch347-bridge-debug.apk` | 102,864 B | 2026-12-23 01:27 | `6c1153a21aed606abdbdbd5ede453b509f9aa9c4f5d159538e6be012e568060a` | Quest debug 测试签名 APK（新增 `SlimeUdpRelay`、配对与 PD 开关按钮） |
+| `dongle_s3.ino.merged.bin` | 4,194,304 B | 2026-12-23 01:49 | `c3491de0308946a2d3cd9fd60596772423313354c176d86d2d1e11188ed9d340` | ESP32-S3 接收棒/PD Hub 主控首次 0 地址刷写（已合入 B1–B3 等审查修复） |
+| `dongle_s3.ino.bin` | 978,192 B | 2026-12-23 01:49 | `14ba7b6ccb6038a9442bf99e2e59c73f0bfc0f11a1b5dd13dd9255616d56c806` | ESP32-S3 应用区固件（`0x10000` 更新用） |
+| `nrf52840-slime-spi-dfu.zip` | 62,296 B | 2026-12-23 01:49 | `44f144d25c61700d96245a10ad5175ea4a92ec1c55b98c5224c45db1ce1e1027` | ProMicro nRF52840 `NRF_SPIM2` 桥接固件 DFU 包（已合入审查修复，未实板联调） |
+| `cymple-ch347-bridge-debug.apk` | 102,864 B | 2026-12-23 01:49 | `ad6af032471360c658b0512cbe19705f0e527900fe5bfe6586f21307eb5eee17` | Quest debug 测试签名 APK（已合入 B6–B8 等审查修复） |
 
 > 注：本机原始目录均保持原样未删除，便于对照与回滚。
