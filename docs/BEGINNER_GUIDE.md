@@ -1,7 +1,7 @@
 # 零基础傻瓜式图文教程（模仿飞书单线图文风格）
 
 > **3 句话先看懂：**
-> 1. **不用写代码、不用编译、不用自己配环境变量**——去 **[Releases](https://github.com/skyslight1/cymple-bridge-pdhub/releases/tag/v0.4-rc1)** 下载 **2 个文件**（1 个一键 EXE + 1 个 Quest APK）就能开搞！
+> 1. **不用写代码、不用装 Python、不用装 SideQuest、不用装 ADB**——Windows 新手只需去下面点下载 **1 个全合一 EXE**，刷机 + 配网 + 装 Quest 软件全包圆！
 > 2. **电脑上不用跑任何黑框脚本**——平时用的时候，电脑只要正常打开 `appCymple` 就行。
 > 3. **照着做肯定能跑通**的是：`左右眼 ESP32-CAM + ESP32-S3 Super Mini + Quest 2`；仓库里的 **PD Hub 电路板（PCB）和 3D 打印外壳目前还没实物验证过，新手先别急着做！**
 >
@@ -40,18 +40,18 @@
 
 ---
 
-## 三、第 1 步：直接点击下载（Windows 新手只需点这 2 个！）
+## 三、第 1 步：直接点击下载（Windows 新手只要下载这 1 个文件！）
 
 > *提示：仓库转公开后下面链接点一下就能直接下载（私密预览期间需登录有权限的 GitHub 账号）。*
 
-1. **[⬇ 点击下载：Cymple一键刷机配网工具（含 esptool + 三套 0x0 整包固件）.exe](https://github.com/skyslight1/cymple-bridge-pdhub/releases/download/v0.4-rc1/Cymple-Flasher-WiFi-Setup-v0.4-rc1.exe)**（约 28 MB）  
-   *已经把刷机内核和左眼 / 右眼 / 接收棒 3 套 `0x0` 整包固件全打包在里面，双击即用，不用再单独下固件！*
-2. **[⬇ 点击下载：Quest2桥接软件_debug测试签名.apk](https://github.com/skyslight1/cymple-bridge-pdhub/releases/download/v0.4-rc1/cymple-ch347-bridge-debug.apk)**（约 88 KB）  
-   *装进 Quest 2 的桥接软件。*
+- **[⬇ 点击下载：Cymple全合一工具（一键刷机 + 配网 + 内置 ADB 装 APK）.exe](https://github.com/skyslight1/cymple-bridge-pdhub/releases/download/v0.4-rc1/Cymple-AIO-Flasher-WiFi-ADB-v0.4-rc1.exe)**（约 32 MB）  
+  *已经内嵌：`esptool v5.3.1` + 左眼 / 右眼 / 接收棒 3 套 `0x0` 整包固件 + `adb.exe` + `Quest2桥接软件 APK`，双击即用、完全离线！*
 
 <details>
-<summary><b>▸ 展开查看：想手动刷机 / 以后无线 OTA 升级？点这里单独下载固件 `.bin`</b></summary>
+<summary><b>▸ 展开查看：想手动刷机 / 用 SideQuest 装 APK / 以后无线 OTA？点这里单独下载</b></summary>
 
+- **Quest 2 桥接软件 APK（仅当不用 EXE 内置安装时需要）**
+  - [Quest2桥接软件_debug测试签名.apk](https://github.com/skyslight1/cymple-bridge-pdhub/releases/download/v0.4-rc1/cymple-ch347-bridge-debug.apk)
 - **首次刷机整包（地址必须填 `0x0`）**
   - [左眼_ESP32-CAM_首次刷机整包_0x0地址.bin](https://github.com/skyslight1/cymple-bridge-pdhub/releases/download/v0.4-rc1/left-esp32cam-merged-0x0.bin)
   - [右眼_ESP32-CAM_首次刷机整包_0x0地址.bin](https://github.com/skyslight1/cymple-bridge-pdhub/releases/download/v0.4-rc1/right-esp32cam-merged-0x0.bin)
@@ -96,9 +96,16 @@
 
 ## 六、第 4 步：给 Quest 2 装软件，日常 4 步直接开用！
 
-### 1. 安装 APK（只需做 1 次）
-- **方法 A（推荐，最傻瓜）**：电脑装 **SideQuest**，连上 Quest 2，直接把 **`Quest2桥接软件_debug测试签名.apk`** 拖进 SideQuest 窗口里自动装完。
-- **方法 B（命令行）**：打开终端运行 `adb install -r cymple-ch347-bridge-debug.apk`。
+### 1. 一键安装桥接软件 APK（只需做 1 次，不用装 SideQuest！）
+直接切到工具的 **「3. 一键装 Quest APK」** 标签页（已内置 `ADB` 和 `APK`）：
+
+![一键装 Quest APK 界面图解](images/guide_06_apk_gui.png)
+
+1. **① 准备 Quest 2**：在 Meta Quest 手机 App 里开启头显「开发者模式」，用数据线连电脑，**戴上头显点「允许 USB 调试」（建议勾选始终允许）**。
+2. **② 确认 APK**：默认已经自动选中内置的 `cymple-ch347-bridge-debug.apk`。
+3. **③ 点「检测 Quest 连接」→「一键安装到 Quest 2」**：安装成功后会自动帮你在 Quest 上打开！
+
+*(如果你更习惯用 SideQuest，也可展开第 1 步折叠栏单独下载 APK 拖进去安装。)*
 
 ### 2. 日常开用 4 步（全程不用开电脑脚本！）
 

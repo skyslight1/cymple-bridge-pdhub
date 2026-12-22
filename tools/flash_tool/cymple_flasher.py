@@ -33,9 +33,15 @@ except ImportError:
     HAS_PYSERIAL = False
 
 
-APP_TITLE = "Cymple 一键刷机与配网工具 v0.4-rc1"
+APP_TITLE = "Cymple 全合一刷机 · 配网 · 装APK工具 v0.4-rc1"
 REPO_RELEASES_URL = "https://github.com/skyslight1/cymple-bridge-pdhub/releases/tag/v0.4-rc1"
 BEGINNER_GUIDE_URL = "https://github.com/skyslight1/cymple-bridge-pdhub/blob/main/docs/BEGINNER_GUIDE.md"
+QUEST_APK_PACKAGE = "org.cymple.ch347bridge"
+QUEST_MAIN_ACTIVITY = "org.cymple.ch347bridge/.MainActivity"
+DEFAULT_APK_NAMES = (
+    "cymple-ch347-bridge-debug.apk",
+    "Quest2桥接软件_debug测试签名.apk",
+)
 
 BOARD_PROFILES = {
     "left": {
@@ -111,6 +117,53 @@ def find_esptool():
     if found:
         return found
     return None
+
+
+def find_adb():
+    extra = []
+    if getattr(sys, "frozen", False):
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            extra.append(Path(meipass) / "adb")
+        extra.append(Path(sys.executable).resolve().parent / "adb")
+    extra.append(Path(__file__).resolve().parent / "adb")
+    for d in extra + resource_dirs():
+        for name in ("adb.exe", "adb"):
+            cand = d / name
+            if cand.exists() and cand.is_file():
+                return str(cand)
+    return shutil.which("adb") or shutil.which("adb.exe")
+
+
+def find_default_apk():
+    extra = []
+    if getattr(sys, "frozen", False):
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            extra.append(Path(meipass) / "apk")
+        extra.append(Path(sys.executable).resolve().parent / "apk")
+    extra.append(Path(__file__).resolve().parent / "apk")
+    for d in extra + resource_dirs():
+        for name in DEFAULT_APK_NAMES:
+            cand = d / name
+            if cand.exists() and cand.is_file():
+                return str(cand)
+    return ""
+
+
+def translate_adb_error(text):
+    t = text.lower()
+    if "unauthorized" in t:
+        return "Quest 尚未授权电脑！请戴上头显，在弹窗里勾选「始终允许」并点「允许 USB 调试」，然后重试。"
+    if "no devices" in t or "device not found" in t or "more than one device" in t:
+        if "more than one" in t:
+            return "检测到多台安卓设备，请先拔掉手机或其他安卓设备，只留 Quest 2。"
+        return "没检测到 Quest 2：请检查① 已开启开发者模式；② 用的是能传数据的 USB 线；③ 头显没有休眠。"
+    if "install_failed_update_incompatible" in t or "signatures do not match" in t:
+        return "旧版本签名冲突：请先在 Quest 2 中卸载旧的 Cymple 桥接 App（或点下方「先卸载旧版」），再重新安装。"
+    if "offline" in t:
+        return "设备显示 offline：请拔插一次 Quest 的 USB 线，戴上头显重新点允许调试。"
+    return "操作失败，请查看上方日志提示并检查 USB 连接与头显授权状态。"
 
 
 def find_default_bin(board_key):
@@ -260,13 +313,14 @@ class CympleFlasherApp:
     def __init__(self, root):
         self.root = root
         self.root.title(APP_TITLE)
-        self.root.geometry("820x660")
-        self.root.minsize(740, 580)
+        self.root.geometry("860x710")
+        self.root.minsize(780, 620)
 
         self.ui_queue = queue.Queue()
         self.flash_proc = None
         self.flashing = False
         self.wifi_busy = False
+        self.adb_busy = False
         self.port_map = {}
 
         self.board_var = tk.StringVar(value="left")
@@ -281,6 +335,10 @@ class CympleFlasherApp:
         self.show_pass_var = tk.BooleanVar(value=False)
         self.lan_target_var = tk.StringVar(value="http://cymple-left.local")
         self.wifi_status_var = tk.StringVar(value="请先拔掉 S3 接收棒，只给左/右眼上电并等待约 15 秒。")
+
+        self.apk_var = tk.StringVar(value=find_default_apk())
+        self.adb_status_var = tk.StringVar(value="请用数据线把 Quest 2 连到电脑，然后点「检测 Quest」。")
+        self.launch_after_var = tk.BooleanVar(value=True)
 
         self._setup_style()
         self._build_ui()
@@ -303,10 +361,11 @@ class CympleFlasherApp:
     def _build_ui(self):
         top = ttk.Frame(self.root, padding=(14, 10, 14, 4))
         top.pack(fill="x")
-        ttk.Label(top, text="Cymple 一键刷机与配网工具", style="Title.TLabel").pack(side="left")
+        ttk.Label(top, text="Cymple 全合一刷机 · 配网 · 装APK工具", style="Title.TLabel").pack(side="left")
         esptool_ok = find_esptool() is not None
-        badge_txt = "刷机内核已就绪" if esptool_ok else "未找到 esptool.exe"
-        badge_fg = "#1b7a3d" if esptool_ok else "#b91c1c"
+        adb_ok = find_adb() is not None
+        badge_txt = f"esptool:{'就绪' if esptool_ok else '缺失'}  |  ADB:{'就绪' if adb_ok else '缺失'}"
+        badge_fg = "#1b7a3d" if (esptool_ok and adb_ok) else "#b45309"
         ttk.Label(top, text=badge_txt, foreground=badge_fg).pack(side="right")
 
         nb = ttk.Notebook(self.root)
@@ -314,13 +373,16 @@ class CympleFlasherApp:
 
         self.tab_flash = ttk.Frame(nb, padding=12)
         self.tab_wifi = ttk.Frame(nb, padding=12)
+        self.tab_apk = ttk.Frame(nb, padding=12)
         self.tab_help = ttk.Frame(nb, padding=12)
         nb.add(self.tab_flash, text="  1. 一键刷写固件  ")
         nb.add(self.tab_wifi, text="  2. 一键无线配网  ")
-        nb.add(self.tab_help, text="  3. 新手必读与状态  ")
+        nb.add(self.tab_apk, text="  3. 一键装 Quest APK  ")
+        nb.add(self.tab_help, text="  4. 新手必读与状态  ")
 
         self._build_flash_tab()
         self._build_wifi_tab()
+        self._build_apk_tab()
         self._build_help_tab()
 
     def _build_flash_tab(self):
@@ -391,6 +453,7 @@ class CympleFlasherApp:
             ),
             foreground="#b45309",
             justify="left",
+            wraplength=790,
         )
         note.pack(fill="x", pady=(0, 10))
 
@@ -449,15 +512,56 @@ class CympleFlasherApp:
         self.wifi_log.pack(side="left", fill="both", expand=True)
         wsb.pack(side="right", fill="y")
 
+    def _build_apk_tab(self):
+        f = self.tab_apk
+
+        tip_box = ttk.LabelFrame(f, text="连接 Quest 2 准备（不用再装 SideQuest 或 ADB！）", style="Section.TLabelframe", padding=10)
+        tip_box.pack(fill="x", pady=(0, 10))
+        ttk.Label(
+            tip_box,
+            text=(
+                "1) 在 Meta Quest 手机 App 中开启头显的「开发者模式」。\n"
+                "2) 用能传数据的 Type-C 线把 Quest 2 连接到电脑。\n"
+                "3) 戴上头显，看到「允许 USB 调试」弹窗后勾选「始终允许」并点「允许」。"
+            ),
+            foreground="#334155",
+            justify="left",
+        ).pack(anchor="w")
+
+        apk_box = ttk.LabelFrame(f, text="要安装的桥接软件 APK（默认已内置）", style="Section.TLabelframe", padding=10)
+        apk_box.pack(fill="x", pady=(0, 10))
+        arow = ttk.Frame(apk_box)
+        arow.pack(fill="x")
+        ttk.Entry(arow, textvariable=self.apk_var).pack(side="left", fill="x", expand=True, padx=(0, 8))
+        ttk.Button(arow, text="手动选择 .apk", command=self._browse_apk).pack(side="left")
+        ttk.Checkbutton(apk_box, text="安装完成后自动在 Quest 2 上打开该软件", variable=self.launch_after_var).pack(anchor="w", pady=(6, 0))
+
+        act = ttk.Frame(f)
+        act.pack(fill="x", pady=(0, 8))
+        ttk.Button(act, text="检测 Quest 连接", command=self._check_adb_devices).pack(side="left", padx=(0, 8))
+        self.install_apk_btn = ttk.Button(act, text="一键安装到 Quest 2", style="Primary.TButton", command=self._start_install_apk)
+        self.install_apk_btn.pack(side="left", padx=(0, 8))
+        ttk.Button(act, text="先卸载旧版", command=self._uninstall_old_apk).pack(side="left")
+
+        ttk.Label(f, textvariable=self.adb_status_var, foreground="#1d4ed8", wraplength=790, justify="left").pack(fill="x", pady=(0, 8))
+
+        alog_box = ttk.LabelFrame(f, text="ADB 安装日志", style="Section.TLabelframe", padding=6)
+        alog_box.pack(fill="both", expand=True)
+        self.adb_log = tk.Text(alog_box, height=12, wrap="word", font=("Consolas", 9), state="disabled", bg="#0f172a", fg="#e2e8f0")
+        asb = ttk.Scrollbar(alog_box, command=self.adb_log.yview)
+        self.adb_log.configure(yscrollcommand=asb.set)
+        self.adb_log.pack(side="left", fill="both", expand=True)
+        asb.pack(side="right", fill="y")
+
     def _build_help_tab(self):
         f = self.tab_help
         txt = (
-            "傻瓜式 4 步上手流程：\n"
-            "  1. 在「一键刷写固件」里，依次刷好 左眼、右眼、接收棒 ESP32-S3（整包自动从 0x0 烧录）。\n"
-            "  2. 在 Quest 2 里用 SideQuest 或 adb 安装 Releases 中的 Quest2桥接软件_debug测试签名.apk。\n"
+            "傻瓜式 4 步上手流程（只需要这 1 个 EXE！）：\n"
+            "  1. 「1. 一键刷写固件」：依次刷好 左眼、右眼、接收棒 ESP32-S3（整包自动从 0x0 烧录）。\n"
+            "  2. 「3. 一键装 Quest APK」：Quest 连电脑点「允许 USB 调试」，一键安装桥接软件。\n"
             "  3. 平时使用时：Quest 2 连 5GHz Wi-Fi，把 ESP32-S3 插到 Quest 上，打开 App 点「开始」并允许权限，\n"
             "     然后直接打开电脑上的 appCymple —— 平时电脑上不需要运行任何脚本！\n"
-            "  4. 如果想调画面亮度或无线升级固件：先拔掉 S3 等 5 秒，用「一键无线配网」让眼睛连上家里 2.4G Wi-Fi，\n"
+            "  4. 如果想调画面亮度或无线升级固件：先拔掉 S3 等 5~15 秒，用「2. 一键无线配网」连上家里 2.4G Wi-Fi，\n"
             "     然后打开 http://cymple-left.local/ 或 http://cymple-right.local/。\n\n"
             "验证状态说明：\n"
             "  • ✅ 已实机验证：ESP32-CAM 左右眼 + ESP32-S3 + Quest 2 APK → PC appCymple 出图（左 ~46.9 / 右 ~40.2 FPS）\n"
@@ -521,6 +625,20 @@ class CympleFlasherApp:
                         messagebox.showinfo("配网成功", msg)
                     else:
                         messagebox.showwarning("配网提示", msg)
+                elif kind == "adb_log":
+                    self._append_log(self.adb_log, payload)
+                elif kind == "adb_status":
+                    self.adb_status_var.set(payload)
+                elif kind == "adb_done":
+                    ok, msg, popup = payload
+                    self.adb_busy = False
+                    self.install_apk_btn.configure(state="normal")
+                    self.adb_status_var.set(msg)
+                    if popup:
+                        if ok:
+                            messagebox.showinfo("操作成功", msg)
+                        else:
+                            messagebox.showwarning("安装提示", msg)
         except queue.Empty:
             pass
         self.root.after(80, self._drain_queue)
@@ -783,6 +901,98 @@ class CympleFlasherApp:
                 self.ui_queue.put(("wifi_log", f"[POST /wifi] {base} 返回 HTTP {code}（SSID={home_ssid}，密码已隐藏）"))
             except Exception as exc:
                 self.ui_queue.put(("wifi_log", f"[下发失败] {base} -> {exc}"))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _browse_apk(self):
+        p = filedialog.askopenfilename(
+            title="选择 Quest 桥接软件 .apk 文件",
+            filetypes=[("Android 安装包", "*.apk"), ("所有文件", "*.*")],
+        )
+        if p:
+            self.apk_var.set(p)
+
+    def _run_adb(self, args, timeout=60):
+        adb = find_adb()
+        if not adb:
+            raise FileNotFoundError("未找到内置 adb.exe，请下载全合一版 EXE。")
+        proc = subprocess.run(
+            [adb, *args],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            creationflags=CREATE_NO_WINDOW,
+        )
+        out = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+        return proc.returncode, out
+
+    def _check_adb_devices(self):
+        if self.adb_busy:
+            return
+        self.adb_busy = True
+        self.adb_status_var.set("正在检测 Quest 2 连接...")
+        def work():
+            try:
+                rc, out = self._run_adb(["devices"], timeout=20)
+                self.ui_queue.put(("adb_log", f"$ adb devices\n{out}"))
+                lines = [l.strip() for l in out.splitlines() if l.strip() and not l.startswith("List of devices") and not l.startswith("*")]
+                if any("\tdevice" in l for l in lines):
+                    devs = [l.split()[0] for l in lines if "\tdevice" in l]
+                    self.ui_queue.put(("adb_done", (True, f"已检测到已授权设备：{', '.join(devs)}，可以直接点「一键安装到 Quest 2」！", False)))
+                elif any("unauthorized" in l for l in lines):
+                    self.ui_queue.put(("adb_done", (False, translate_adb_error("unauthorized"), True)))
+                elif any("offline" in l for l in lines):
+                    self.ui_queue.put(("adb_done", (False, translate_adb_error("offline"), True)))
+                else:
+                    self.ui_queue.put(("adb_done", (False, translate_adb_error("no devices"), False)))
+            except Exception as exc:
+                self.ui_queue.put(("adb_done", (False, f"检测失败：{exc}", True)))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _start_install_apk(self):
+        if self.adb_busy:
+            return
+        apk_path = self.apk_var.get().strip()
+        if not apk_path or not Path(apk_path).exists():
+            messagebox.showwarning("缺少 APK", "未找到 APK 文件，请点「手动选择 .apk」或使用内置版 EXE。")
+            return
+        self.adb_busy = True
+        self.install_apk_btn.configure(state="disabled")
+        self.adb_status_var.set("正在安装桥接软件到 Quest 2，请稍候...")
+        launch_after = self.launch_after_var.get()
+        def work():
+            try:
+                self.ui_queue.put(("adb_log", f"\n=== 开始安装：{Path(apk_path).name} ==="))
+                rc, out = self._run_adb(["install", "-r", apk_path], timeout=90)
+                self.ui_queue.put(("adb_log", out))
+                if rc != 0 or "Success" not in out:
+                    self.ui_queue.put(("adb_done", (False, translate_adb_error(out), True)))
+                    return
+                if launch_after:
+                    rc2, out2 = self._run_adb(["shell", "am", "start", "-n", QUEST_MAIN_ACTIVITY], timeout=20)
+                    self.ui_queue.put(("adb_log", f"[自动启动] rc={rc2} {out2}"))
+                msg = "安装成功！已在 Quest 2 未知来源中就绪" + ("，并已尝试自动打开！" if launch_after else "。")
+                self.ui_queue.put(("adb_done", (True, msg, True)))
+            except Exception as exc:
+                self.ui_queue.put(("adb_done", (False, f"安装出错：{exc}", True)))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _uninstall_old_apk(self):
+        if self.adb_busy:
+            return
+        self.adb_busy = True
+        self.adb_status_var.set("正在卸载旧版桥接软件...")
+        def work():
+            try:
+                rc, out = self._run_adb(["uninstall", QUEST_APK_PACKAGE], timeout=30)
+                self.ui_queue.put(("adb_log", f"$ adb uninstall {QUEST_APK_PACKAGE}\n{out}"))
+                if rc == 0:
+                    self.ui_queue.put(("adb_done", (True, "旧版已卸载，现在可以重新点「一键安装到 Quest 2」。", False)))
+                else:
+                    self.ui_queue.put(("adb_done", (False, f"未卸载（可能原本没装）：{out}", False)))
+            except Exception as exc:
+                self.ui_queue.put(("adb_done", (False, f"卸载出错：{exc}", True)))
         threading.Thread(target=work, daemon=True).start()
 
     def _reboot_device(self):

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""使用 PyInstaller 构建零基础单文件 Windows EXE（可选内嵌 esptool 与 3 个整包固件）."""
+"""使用 PyInstaller 构建零基础全合一单文件 Windows EXE（可选内嵌 esptool + 3套整包固件 + ADB + Quest APK）."""
 import argparse
 import os
 import shutil
@@ -27,7 +27,9 @@ def find_esptool_bin(explicit):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--esptool", default="", help="esptool.exe 路径（也可用 ESPTOOL_PATH 环境变量）")
-    ap.add_argument("--firmware-dir", default="", help="可选：包含 left/right/dongle_s3 整包 .bin 的目录，一并打包进单文件 EXE")
+    ap.add_argument("--firmware-dir", default="", help="可选：包含 left/right/dongle_s3 整包 .bin 的目录")
+    ap.add_argument("--adb-dir", default="", help="可选：包含 adb.exe 及配套 DLL 的 platform-tools 目录")
+    ap.add_argument("--apk", default="", help="可选：要内嵌的 Quest 桥接 APK 文件路径")
     ap.add_argument("--name", default="Cymple一键刷机配网工具", help="输出 EXE 名称（不含 .exe）")
     args = ap.parse_args()
 
@@ -60,6 +62,24 @@ def main():
                 cmd.extend(["--add-data", f"{cand}{sep}firmware"])
             else:
                 print(f"WARNING: missing firmware {cand}")
+
+    if args.adb_dir:
+        adb_dir = Path(args.adb_dir)
+        for fname in ("adb.exe", "AdbWinApi.dll", "AdbWinUsbApi.dll", "libwinpthread-1.dll"):
+            cand = adb_dir / fname
+            if cand.exists():
+                print(f"Embedding ADB: {cand}")
+                cmd.extend(["--add-binary", f"{cand}{sep}adb"])
+            else:
+                print(f"WARNING: missing ADB file {cand}")
+
+    if args.apk:
+        apk = Path(args.apk)
+        if apk.exists():
+            print(f"Embedding APK: {apk}")
+            cmd.extend(["--add-data", f"{apk}{sep}apk"])
+        else:
+            print(f"WARNING: missing APK {apk}")
 
     cmd.append(str(HERE / "cymple_flasher.py"))
     print("RUN:", " ".join(cmd))
