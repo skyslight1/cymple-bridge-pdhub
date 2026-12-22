@@ -40,7 +40,7 @@
 | [`android/`](android/) | Quest 中继 APK 源码（`org.cymple.ch347bridge`，含 `EspNowUsbTransport`、`EspNowUsbFramer`、`CympleUdpRelay`） |
 | [`pc/`](pc/) | PC 端桥接工具与 `s3_usb_to_cymple.py`（**仅可选调试用**，Quest 2 正常使用无需运行任何 PC 脚本） |
 | [`protocol_tests/`](protocol_tests/) | 跨语言协议测试与原创合成 `tiny.jpg` 测试向量 |
-| [`tools/`](tools/) | 自动化验证脚本 `verify.py` 与驱动辅助脚本 |
+| [`tools/`](tools/) | 自动化验证脚本 `verify.py`、**Windows 一键刷机与配网 GUI 源码（[`tools/flash_tool/`](tools/flash_tool/)）** 及驱动辅助脚本 |
 | [`hardware/`](hardware/) | PD Hub `v0.4 RC1` EasyEDA Pro 工程、`Gerber_RC1.zip`、SMT/混合 BOM 与 CPL（详见 [`hardware/README.md`](hardware/README.md)） |
 | [`enclosure/`](enclosure/) | `v0.4` 3D 打印外壳 `.stl`、Blender `.blend`、`.glb` 预览及参数化脚本（详见 [`enclosure/README.md`](enclosure/README.md)） |
 | [`docs/`](docs/) | 总览、设计文档、协议规范、构建/安装/回滚文档与渲染图 |

@@ -11,9 +11,12 @@ android/out/
 pc/out/
 protocol_tests/out/
 tools/out/
+tools/flash_tool/dist/
+tools/flash_tool/build/
 *.elf
 *.map
 *.bin
+*.exe
 *.apk
 *.dex
 *.class
