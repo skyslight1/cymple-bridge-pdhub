@@ -3,7 +3,8 @@
 import os
 from PIL import Image, ImageDraw, ImageFont
 
-OUT_DIR = r"D:\Workspace\Cymple逆向与修改\docs\images"
+from pathlib import Path
+OUT_DIR = str(Path(__file__).resolve().parents[2] / "docs" / "images")
 os.makedirs(OUT_DIR, exist_ok=True)
 
 FONT_REG = r"C:\Windows\Fonts\msyh.ttc"

@@ -4,10 +4,12 @@ import tkinter as tk
 from tkinter import ttk
 from PIL import ImageDraw, ImageFont, ImageGrab
 
-sys.path.insert(0, r"D:\Workspace\Cymple逆向与修改\tools\flash_tool")
+from pathlib import Path
+REPO_ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO_ROOT / "tools" / "flash_tool"))
 import cymple_flasher as cf
 
-OUT_DIR = r"D:\Workspace\Cymple逆向与修改\docs\images"
+OUT_DIR = str(REPO_ROOT / "docs" / "images")
 os.makedirs(OUT_DIR, exist_ok=True)
 FONT_BOLD = r"C:\Windows\Fonts\msyhbd.ttc"
 
