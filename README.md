@@ -8,6 +8,8 @@
 4. **CympleFaceTracking + SmolSlime PD Hub `v0.4 RC1`（仅适配 Quest 2）**：`86 × 62 mm` 4 层 PCB（EasyEDA Pro 工程 + Gerber + BOM/CPL），集成 `FUSB302BMPX`（`5V/3A PR_SWAP`）、背靠背 P-MOS、双独立 5V 输出开关、`CR3520` 5V 降压、`ESP32-S3` 与 `ProMicro nRF52840` 正交双天线布局及 SPI 预留互联。
 5. **`v0.4` 3D 打印散热外壳**：`92 × 68 × 26.1 mm` 免支撑双件套（平躺 `3007` 风扇下吹 `CR3520` 铝鳍片），附 Blender 源工程、参数化建模脚本与可直接打印的 `.stl`。
 
+> **完全不懂代码？** 直接看 [**零基础傻瓜式使用教程（`docs/BEGINNER_GUIDE.md`）**](docs/BEGINNER_GUIDE.md)，去 [Releases](https://github.com/skyslight1/cymple-bridge-pdhub/releases) 下载做好的 APK 和中文命名固件就能用，电脑上不用跑任何脚本！
+
 > **重要声明**：本项目**仅包含自主编写的代码、硬件工程与原创测试样本**，**不捆绑**闭源 Cymple 程序、`cympleface.dll`、模型文件、WCH 官方闭源库、用户 Wi-Fi 凭据或任何个人购买链接。Cymple 电脑端软件须由使用者自行合法获取并安装。
 
 ---
@@ -36,7 +38,7 @@
 |---|---|
 | [`firmware/`](firmware/) | ESP32-CAM 左右眼固件（`left/`、`right/`）、`dongle_s3/` 接收棒、共享协议与无线/同步核心（`common/`）及构建脚本 `build.py` |
 | [`android/`](android/) | Quest 中继 APK 源码（`org.cymple.ch347bridge`，含 `EspNowUsbTransport`、`EspNowUsbFramer`、`CympleUdpRelay`） |
-| [`pc/`](pc/) | PC 端桥接工具与 `s3_usb_to_cymple.py`（纯 Python 标准库，无 pip 强制依赖） |
+| [`pc/`](pc/) | PC 端桥接工具与 `s3_usb_to_cymple.py`（**仅可选调试用**，Quest 2 正常使用无需运行任何 PC 脚本） |
 | [`protocol_tests/`](protocol_tests/) | 跨语言协议测试与原创合成 `tiny.jpg` 测试向量 |
 | [`tools/`](tools/) | 自动化验证脚本 `verify.py` 与驱动辅助脚本 |
 | [`hardware/`](hardware/) | PD Hub `v0.4 RC1` EasyEDA Pro 工程、`Gerber_RC1.zip`、SMT/混合 BOM 与 CPL（详见 [`hardware/README.md`](hardware/README.md)） |
@@ -69,7 +71,8 @@
 
 ## 快速导航
 
-- **使用教程（含已验证 / 未验证清单）**：[`docs/USER_GUIDE.md`](docs/USER_GUIDE.md)
+- **零基础傻瓜式教程（新手从这里开始）**：[`docs/BEGINNER_GUIDE.md`](docs/BEGINNER_GUIDE.md)
+- **完整使用教程（含已验证 / 未验证清单）**：[`docs/USER_GUIDE.md`](docs/USER_GUIDE.md)
 - 项目全貌与历史演进：[`docs/PROJECT_OVERVIEW.md`](docs/PROJECT_OVERVIEW.md)
 - 开源发布前检查清单：[`docs/OPEN_SOURCE_CHECKLIST.md`](docs/OPEN_SOURCE_CHECKLIST.md)
 - 三模传输 / 无线 OTA / 双眼同步：[`docs/DUAL_TRANSPORT.md`](docs/DUAL_TRANSPORT.md)
