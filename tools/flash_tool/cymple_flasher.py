@@ -22,6 +22,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import webbrowser
+import zlib
 from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
@@ -33,7 +34,11 @@ except ImportError:
     HAS_PYSERIAL = False
 
 
-APP_TITLE = "Cymple 全合一刷机 · 配网 · 装APK工具 v0.4-rc1"
+APP_TITLE = "Cymple 全合一刷机 · 直写Wi-Fi · 装APK工具 v0.4-rc1"
+NVS_PARTITION_OFFSET = 0x009000
+NVS_PARTITION_SIZE = 0x005000
+NVS_PAGE_SIZE = 4096
+NVS_NAMESPACE = "cymplebridge"
 REPO_RELEASES_URL = "https://github.com/skyslight1/cymple-bridge-pdhub/releases/tag/v0.4-rc1"
 BEGINNER_GUIDE_URL = "https://github.com/skyslight1/cymple-bridge-pdhub/blob/main/docs/BEGINNER_GUIDE.md"
 QUEST_APK_PACKAGE = "org.cymple.ch347bridge"
@@ -149,6 +154,103 @@ def find_default_apk():
             if cand.exists() and cand.is_file():
                 return str(cand)
     return ""
+
+
+def _nvs_crc32(data):
+    return zlib.crc32(data, 0xFFFFFFFF) & 0xFFFFFFFF
+
+
+def _nvs_set_written(bitmap, idx):
+    byte_idx = idx // 4
+    bit_shift = (idx % 4) * 2
+    # EMPTY = 0b11, WRITTEN = 0b10 -> clear low bit of 2-bit slot
+    bitmap[byte_idx] &= ~(1 << bit_shift)
+
+
+def _nvs_encode_u8_entry(ns_idx, key, val):
+    ent = bytearray(32)
+    ent[0] = ns_idx
+    ent[1] = 0x01  # NVS_TYPE_U8
+    ent[2] = 1     # span
+    ent[3] = 0xFF  # chunk index (unused)
+    kb = key.encode("ascii")[:15]
+    ent[8 : 8 + len(kb)] = kb
+    ent[24] = val & 0xFF
+    for i in range(25, 32):
+        ent[i] = 0xFF
+    ent[4:8] = _nvs_crc32(bytes(ent[0:4]) + bytes(ent[8:32])).to_bytes(4, "little")
+    return bytes(ent)
+
+
+def _nvs_encode_str_entries(ns_idx, key, value):
+    raw = value.encode("utf-8") + b"\x00"
+    data_slots = (len(raw) + 31) // 32
+    span = 1 + data_slots
+    hdr = bytearray(32)
+    hdr[0] = ns_idx
+    hdr[1] = 0x21  # NVS_TYPE_STR
+    hdr[2] = span
+    hdr[3] = 0xFF
+    kb = key.encode("ascii")[:15]
+    hdr[8 : 8 + len(kb)] = kb
+    hdr[24:26] = len(raw).to_bytes(2, "little")
+    hdr[26:28] = b"\xff\xff"
+    hdr[28:32] = _nvs_crc32(raw).to_bytes(4, "little")
+    hdr[4:8] = _nvs_crc32(bytes(hdr[0:4]) + bytes(hdr[8:32])).to_bytes(4, "little")
+    payload = bytearray(b"\xff" * (data_slots * 32))
+    payload[0 : len(raw)] = raw
+    return bytes(hdr) + bytes(payload), span
+
+
+def build_cymple_nvs_wifi_bin(ssid, password, partition_size=NVS_PARTITION_SIZE):
+    """生成符合 ESP-IDF NVS v2 规范的分区镜像（写入 cymplebridge/{ssid,pass}）."""
+    if not ssid or len(ssid.encode("utf-8")) > 32:
+        raise ValueError("Wi-Fi 名称长度必须为 1~32 字节")
+    if len(password.encode("utf-8")) > 63:
+        raise ValueError("Wi-Fi 密码长度不能超过 63 字节")
+    if partition_size < NVS_PAGE_SIZE or partition_size % NVS_PAGE_SIZE != 0:
+        raise ValueError("NVS 分区大小必须是 4096 的整数倍")
+
+    part = bytearray(b"\xff" * partition_size)
+    page = bytearray(b"\xff" * NVS_PAGE_SIZE)
+    # Page header (32B): state=ACTIVE(0xFFFFFFFE), seq=0, version=0xFE (v2), reserved=0xFF, crc32
+    page[0:4] = (0xFFFFFFFE).to_bytes(4, "little")
+    page[4:8] = (0).to_bytes(4, "little")
+    page[8] = 0xFE
+    page[28:32] = _nvs_crc32(bytes(page[4:28])).to_bytes(4, "little")
+
+    bitmap = bytearray(b"\xff" * 32)
+    cursor = 0
+
+    def put_entry(blob, span):
+        nonlocal cursor
+        if cursor + span > 126:
+            raise ValueError("NVS 页空间不足")
+        start = 64 + cursor * 32
+        page[start : start + len(blob)] = blob
+        for i in range(span):
+            _nvs_set_written(bitmap, cursor + i)
+        cursor += span
+
+    # Namespace index 0 registers "cymplebridge" -> ns_idx 1
+    put_entry(_nvs_encode_u8_entry(0, NVS_NAMESPACE, 1), 1)
+    ssid_blob, ssid_span = _nvs_encode_str_entries(1, "ssid", ssid)
+    put_entry(ssid_blob, ssid_span)
+    pass_blob, pass_span = _nvs_encode_str_entries(1, "pass", password)
+    put_entry(pass_blob, pass_span)
+
+    page[32:64] = bitmap
+    part[0:NVS_PAGE_SIZE] = page
+    return bytes(part)
+
+
+def patch_merged_bin_with_nvs(merged_bin_path, nvs_bytes):
+    data = bytearray(Path(merged_bin_path).read_bytes())
+    end = NVS_PARTITION_OFFSET + len(nvs_bytes)
+    if len(data) < end:
+        raise ValueError("所选文件太小，不是完整的 4MB merged 整包固件")
+    data[NVS_PARTITION_OFFSET:end] = nvs_bytes
+    return bytes(data)
 
 
 def translate_adb_error(text):
@@ -313,8 +415,8 @@ class CympleFlasherApp:
     def __init__(self, root):
         self.root = root
         self.root.title(APP_TITLE)
-        self.root.geometry("860x710")
-        self.root.minsize(780, 620)
+        self.root.geometry("860x780")
+        self.root.minsize(780, 680)
 
         self.ui_queue = queue.Queue()
         self.flash_proc = None
@@ -327,6 +429,8 @@ class CympleFlasherApp:
         self.port_var = tk.StringVar(value="")
         self.bin_var = tk.StringVar(value="")
         self.erase_var = tk.BooleanVar(value=False)
+        self.flash_write_wifi_var = tk.BooleanVar(value=False)
+        self.flash_show_pass_var = tk.BooleanVar(value=False)
         self.status_var = tk.StringVar(value="准备就绪。请先选择要刷写的板子并插入电脑 USB。")
 
         self.setup_ap_var = tk.StringVar(value="")
@@ -375,8 +479,8 @@ class CympleFlasherApp:
         self.tab_wifi = ttk.Frame(nb, padding=12)
         self.tab_apk = ttk.Frame(nb, padding=12)
         self.tab_help = ttk.Frame(nb, padding=12)
-        nb.add(self.tab_flash, text="  1. 一键刷写固件  ")
-        nb.add(self.tab_wifi, text="  2. 一键无线配网  ")
+        nb.add(self.tab_flash, text="  1. 一键刷机+直写Wi-Fi  ")
+        nb.add(self.tab_wifi, text="  2. 无线改Wi-Fi(备用)  ")
         nb.add(self.tab_apk, text="  3. 一键装 Quest APK  ")
         nb.add(self.tab_help, text="  4. 新手必读与状态  ")
 
@@ -419,17 +523,55 @@ class CympleFlasherApp:
         ttk.Button(brow, text="手动选择 .bin", command=self._browse_bin).pack(side="left")
         ttk.Checkbutton(
             bin_box,
-            text="刷写前清空旧配置（抹除旧 Wi-Fi 密码；第一次刷或遇到故障时可勾选）",
+            text="刷写前清空旧配置（抹除旧参数；首次刷或排查故障时可勾选）",
             variable=self.erase_var,
         ).pack(anchor="w", pady=(6, 0))
+
+        self.wifi_inline_box = ttk.LabelFrame(
+            f,
+            text="第四步（可选，超省事！）：刷机时顺便把家里 2.4GHz Wi-Fi 直接写进板子",
+            style="Section.TLabelframe",
+            padding=10,
+        )
+        self.wifi_inline_box.pack(fill="x", pady=(0, 8))
+        self.flash_wifi_chk = ttk.Checkbutton(
+            self.wifi_inline_box,
+            text="刷机时同时写入 Wi-Fi（不用再连 Cymple-Setup 热点配网；只支持 2.4GHz，日志隐藏密码）",
+            variable=self.flash_write_wifi_var,
+            command=self._sync_inline_wifi_ui,
+        )
+        self.flash_wifi_chk.pack(anchor="w")
+        wrow = ttk.Frame(self.wifi_inline_box)
+        wrow.pack(fill="x", pady=(6, 0))
+        ttk.Label(wrow, text="2.4G 名称：", width=10).pack(side="left")
+        self.flash_ssid_entry = ttk.Entry(wrow, textvariable=self.home_ssid_var)
+        self.flash_ssid_entry.pack(side="left", fill="x", expand=True, padx=(0, 12))
+        ttk.Label(wrow, text="密码：", width=6).pack(side="left")
+        self.flash_pass_entry = ttk.Entry(wrow, textvariable=self.home_pass_var, show="•")
+        self.flash_pass_entry.pack(side="left", fill="x", expand=True, padx=(0, 8))
+        self.flash_show_chk = ttk.Checkbutton(
+            wrow,
+            text="显示",
+            variable=self.flash_show_pass_var,
+            command=lambda: self.flash_pass_entry.configure(show="" if self.flash_show_pass_var.get() else "•"),
+        )
+        self.flash_show_chk.pack(side="left")
+        self.inline_wifi_tip = ttk.Label(
+            self.wifi_inline_box,
+            text="小提示：填完后也可直接点右侧「仅串口写入 Wi-Fi」，不用重刷 4MB 整包，2 秒搞定！",
+            foreground="#64748b",
+        )
+        self.inline_wifi_tip.pack(anchor="w", pady=(4, 0))
 
         act = ttk.Frame(f)
         act.pack(fill="x", pady=(2, 8))
         self.flash_btn = ttk.Button(act, text="一键刷写固件", style="Primary.TButton", command=self._start_flash)
         self.flash_btn.pack(side="left")
+        self.wifi_only_btn = ttk.Button(act, text="仅串口写入 Wi-Fi", command=self._start_serial_wifi_only)
+        self.wifi_only_btn.pack(side="left", padx=(8, 0))
         self.cancel_btn = ttk.Button(act, text="停止", command=self._cancel_flash, state="disabled")
         self.cancel_btn.pack(side="left", padx=(8, 0))
-        ttk.Label(act, textvariable=self.status_var, foreground="#1d4ed8").pack(side="left", padx=(14, 0))
+        ttk.Label(act, textvariable=self.status_var, foreground="#1d4ed8", wraplength=410).pack(side="left", padx=(12, 0))
 
         self.progress = ttk.Progressbar(f, mode="determinate", maximum=100)
         self.progress.pack(fill="x", pady=(0, 8))
@@ -448,8 +590,8 @@ class CympleFlasherApp:
         note = ttk.Label(
             f,
             text=(
-                "使用前提：只给「左眼」或「右眼」上电，先不要插 ESP32-S3 接收棒，等约 15 秒后眼睛会放出配网热点 Cymple-Setup-xxx。\n"
-                "重要提醒：ESP32 只支持 2.4GHz Wi-Fi（搜不到 5GHz）；本工具不会上传或保存你的密码到日志。"
+                "更推荐直接在「1. 一键刷机+直写Wi-Fi」里刷机/串口写入！本页仅用于已经装好后不想插 USB、想无线修改 Wi-Fi 时使用。\n"
+                "使用前提：只给「左眼」或「右眼」上电，先不要插 S3 接收棒，等约 15 秒；ESP32 只支持 2.4GHz Wi-Fi（日志隐藏密码）。"
             ),
             foreground="#b45309",
             justify="left",
@@ -596,6 +738,7 @@ class CympleFlasherApp:
                     self.flashing = False
                     self.flash_btn.configure(state="normal")
                     self.cancel_btn.configure(state="disabled")
+                    self._sync_inline_wifi_ui()
                     self.status_var.set(msg)
                     if ok:
                         self.progress["value"] = 100
@@ -643,12 +786,31 @@ class CympleFlasherApp:
             pass
         self.root.after(80, self._drain_queue)
 
+    def _sync_inline_wifi_ui(self):
+        is_s3 = self.board_var.get() == "dongle_s3"
+        if is_s3:
+            self.flash_wifi_chk.configure(state="disabled")
+            self.flash_ssid_entry.configure(state="disabled")
+            self.flash_pass_entry.configure(state="disabled")
+            self.flash_show_chk.configure(state="disabled")
+            self.wifi_only_btn.configure(state="disabled")
+            self.inline_wifi_tip.configure(text="接收棒 ESP32-S3 走 ESP-NOW 无线直连，不需要配家里 Wi-Fi。")
+        else:
+            self.flash_wifi_chk.configure(state="normal")
+            en = "normal" if self.flash_write_wifi_var.get() else "disabled"
+            self.flash_ssid_entry.configure(state=en)
+            self.flash_pass_entry.configure(state=en)
+            self.flash_show_chk.configure(state=en)
+            self.wifi_only_btn.configure(state="normal" if not self.flashing else "disabled")
+            self.inline_wifi_tip.configure(text="小提示：勾选后刷机一步完成 Wi-Fi 配置；已刷好固件也可直接点下方「仅串口写入 Wi-Fi」（2 秒搞定）。")
+
     def _on_board_change(self):
         key = self.board_var.get()
         profile = BOARD_PROFILES[key]
         self.board_tip_lbl.configure(text=profile["tip"])
         default_bin = find_default_bin(key)
         self.bin_var.set(default_bin)
+        self._sync_inline_wifi_ui()
         if default_bin:
             self.status_var.set(f"已自动匹配 {profile['label']} 整包固件")
         else:
@@ -687,6 +849,63 @@ class CympleFlasherApp:
     def _toggle_pass(self):
         self.pass_entry.configure(show="" if self.show_pass_var.get() else "•")
 
+    def _build_validated_nvs(self):
+        ssid = self.home_ssid_var.get().strip()
+        pwd = self.home_pass_var.get()
+        if not ssid or len(ssid.encode("utf-8")) > 32:
+            raise ValueError("请填写有效的 2.4GHz Wi-Fi 名称（1~32 字节）。")
+        if len(pwd.encode("utf-8")) > 63:
+            raise ValueError("Wi-Fi 密码不能超过 63 字节。")
+        if ssid.lower().startswith("cymple-setup-"):
+            raise ValueError("请填你家路由器 2.4GHz 名称，不要填设备配网热点名。")
+        return ssid, build_cymple_nvs_wifi_bin(ssid, pwd)
+
+    def _start_serial_wifi_only(self):
+        if self.flashing:
+            return
+        if self.board_var.get() == "dongle_s3":
+            messagebox.showinfo("不需要配网", "接收棒 ESP32-S3 走 ESP-NOW 直连，不需要配置家里 Wi-Fi。")
+            return
+        esptool = find_esptool()
+        if not esptool:
+            messagebox.showerror("缺少刷机工具", "未找到 esptool.exe。")
+            return
+        port_label = self.port_var.get()
+        port = self.port_map.get(port_label, port_label.split()[0] if port_label else "")
+        if not port:
+            messagebox.showwarning("请先选串口", "请先插上左眼或右眼并点击「刷新串口」，选中对应的 COM 口。")
+            return
+        try:
+            ssid, nvs_bytes = self._build_validated_nvs()
+        except ValueError as exc:
+            messagebox.showwarning("Wi-Fi 信息有误", str(exc))
+            return
+
+        fd, temp_nvs = tempfile.mkstemp(prefix="cymple_nvs_", suffix=".bin")
+        with os.fdopen(fd, "wb") as fp:
+            fp.write(nvs_bytes)
+
+        profile = BOARD_PROFILES[self.board_var.get()]
+        cmd = [
+            esptool,
+            "--chip", profile["chip"],
+            "--port", port,
+            "--baud", profile["baud"],
+            "--before", "default-reset",
+            "--after", "hard-reset",
+            "write-flash",
+            hex(NVS_PARTITION_OFFSET), temp_nvs,
+        ]
+        self.flashing = True
+        self.flash_btn.configure(state="disabled")
+        self.wifi_only_btn.configure(state="disabled")
+        self.cancel_btn.configure(state="normal")
+        self.progress["value"] = 0
+        self.status_var.set(f"正在直接写入 Wi-Fi 到 {profile['label']} NVS...")
+        self._append_log(self.flash_log, f"\n=== 仅串口写入 Wi-Fi：{profile['label']} @ {port} ===")
+        self._append_log(self.flash_log, f"SSID: {ssid}（密码已隐藏）  NVS 地址: {hex(NVS_PARTITION_OFFSET)}")
+        threading.Thread(target=self._flash_worker, args=(cmd, f"{profile['label']} Wi-Fi 配置", [temp_nvs]), daemon=True).start()
+
     def _start_flash(self):
         if self.flashing:
             return
@@ -713,6 +932,23 @@ class CympleFlasherApp:
                 return
 
         profile = BOARD_PROFILES[self.board_var.get()]
+        target_bin = bin_path
+        temp_files = []
+        wifi_note = ""
+        if self.board_var.get() != "dongle_s3" and self.flash_write_wifi_var.get():
+            try:
+                ssid, nvs_bytes = self._build_validated_nvs()
+                patched = patch_merged_bin_with_nvs(bin_path, nvs_bytes)
+                fd, temp_bin = tempfile.mkstemp(prefix="cymple_merged_wifi_", suffix=".bin")
+                with os.fdopen(fd, "wb") as fp:
+                    fp.write(patched)
+                target_bin = temp_bin
+                temp_files.append(temp_bin)
+                wifi_note = f"（已内嵌 Wi-Fi：{ssid}，密码已隐藏）"
+            except ValueError as exc:
+                messagebox.showwarning("无法内嵌 Wi-Fi", str(exc))
+                return
+
         cmd = [
             esptool,
             "--chip", profile["chip"],
@@ -724,17 +960,18 @@ class CympleFlasherApp:
         ]
         if self.erase_var.get():
             cmd.append("--erase-all")
-        cmd.extend(["0x0", bin_path])
+        cmd.extend(["0x0", target_bin])
 
         self.flashing = True
         self.flash_btn.configure(state="disabled")
+        self.wifi_only_btn.configure(state="disabled")
         self.cancel_btn.configure(state="normal")
         self.progress["value"] = 0
         self.status_var.set(f"正在刷写 {profile['label']}（{port}）...")
-        self._append_log(self.flash_log, f"\n=== 开始刷写 {profile['label']} @ {port} ===")
+        self._append_log(self.flash_log, f"\n=== 开始刷写 {profile['label']} @ {port} {wifi_note} ===")
         self._append_log(self.flash_log, f"文件: {Path(bin_path).name}  地址: 0x0")
 
-        threading.Thread(target=self._flash_worker, args=(cmd, profile["label"]), daemon=True).start()
+        threading.Thread(target=self._flash_worker, args=(cmd, profile["label"] + ("（含 Wi-Fi）" if wifi_note else ""), temp_files), daemon=True).start()
 
     def _cancel_flash(self):
         proc = self.flash_proc
@@ -745,7 +982,7 @@ class CympleFlasherApp:
             except Exception:
                 pass
 
-    def _flash_worker(self, cmd, label):
+    def _flash_worker(self, cmd, label, cleanup_files=None):
         collected = []
         try:
             proc = subprocess.Popen(
@@ -778,6 +1015,12 @@ class CympleFlasherApp:
             self.ui_queue.put(("flash_done", (False, f"启动刷写工具失败：{exc}")))
         finally:
             self.flash_proc = None
+            for tf in (cleanup_files or []):
+                try:
+                    if os.path.exists(tf):
+                        os.remove(tf)
+                except OSError:
+                    pass
 
     def _scan_aps(self):
         self.wifi_status_var.set("正在扫描周围 Wi-Fi 热点...")
