@@ -1,0 +1,35 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+
+# Build outputs & caches
+firmware/out/
+firmware/*/build/
+android/out/
+pc/out/
+protocol_tests/out/
+tools/out/
+*.elf
+*.map
+*.bin
+*.apk
+*.dex
+*.class
+*.idsig
+*.keystore
+*.jks
+
+# Local IDE / tool metadata
+.zcode/
+.vscode/
+.pio/
+*.blend1
+
+# Local captures, logs & personal config
+*.log
+*.jsonl
+.env
+.env.*
+secrets.*

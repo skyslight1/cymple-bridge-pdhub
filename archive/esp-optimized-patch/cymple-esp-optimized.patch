@@ -1,0 +1,837 @@
+﻿diff --git a/src/camCfg.h b/src/camCfg.h
+index 54acbe6..e01852c 100644
+--- a/src/camCfg.h
++++ b/src/camCfg.h
+@@ -2,6 +2,10 @@
+ #define _CAM_PINS_DEF_H_
+ #include <esp_camera.h>
+ #include "config.h"
++
++// JPEG 质量 (0-63，越小画质越高但体积越大；在 2.4GHz 干扰较大环境下可适当提高到 10~12 以减少单帧分片数)
++#define CAM_JPEG_QUALITY 7
++
+ /** @brief Pin definition for AI Thinker ESP32-CAM. */
+ constexpr camera_config_t camconfig{
+   .pin_pwdn = 32,
+@@ -26,10 +30,10 @@ constexpr camera_config_t camconfig{
+   .ledc_channel = LEDC_CHANNEL_0,
+ 
+   .pixel_format = PIXFORMAT_JPEG, //YUV422,GRAYSCALE,RGB565,JPEG
+-  .frame_size = FRAMESIZE_VGA,    //QQVGA-UXGA, For ESP32, do not use sizes above QVGA when not JPEG. The performance of the ESP32-S series has improved a lot, but JPEG mode always gives better frame rates.
++  .frame_size = FRAMESIZE_QVGA,   //与运行时分辨率保持一致，避免预分配过大的帧缓冲
+ 
+-  .jpeg_quality = 7, //0-63, for OV series camera sensors, lower number means higher quality(图片过大可能会导致堆栈溢出)
++  .jpeg_quality = CAM_JPEG_QUALITY, //0-63, for OV series camera sensors, lower number means higher quality
+   .fb_count = 2,       //When jpeg mode is used, if fb_count more than one, the driver will work in continuous mode.
+   .grab_mode = CAMERA_GRAB_LATEST,
+ };
+-#endif
+\ No newline at end of file
++#endif
+diff --git a/src/drv/network.h b/src/drv/network.h
+index e8288cc..5bf481b 100644
+--- a/src/drv/network.h
++++ b/src/drv/network.h
+@@ -2,17 +2,31 @@
+ #define _NETWORK_HPP
+ #include <Arduino.h>
+ #include <WiFi.h>
++#include <esp_wifi.h>
+ #include "../serialMsg.h"
+ namespace networkApi
+ {
++    static void beginConnect(const char *pSSID, const char *pPassword)
++    {
++        if(NULL == pSSID || '\0' == pSSID[0]){
++            return;
++        }
++        WiFi.setSleep(false);
++        esp_wifi_set_ps(WIFI_PS_NONE);
++        WiFi.setAutoReconnect(true);
++        WiFi.begin(pSSID, pPassword ? pPassword : "");
++    }
++
+     static bool connect(const char *pSSID, const char *pPassword)
+     {
+-        WiFi.begin(pSSID, pPassword);
+-        if(WL_CONNECTED != WiFi.waitForConnectResult())
++        beginConnect(pSSID, pPassword);
++        if(WL_CONNECTED != WiFi.waitForConnectResult(5000))
+         {
+             serial_writelog("Fail to connect to %s\n", pSSID);
+         }
+         else{
++            WiFi.setSleep(false);
++            esp_wifi_set_ps(WIFI_PS_NONE);
+             serial_writelog("Success to connect to WIFI\r\n");
+         }
+         return WiFi.isConnected();
+@@ -20,4 +34,4 @@ namespace networkApi
+ };
+ 
+ 
+-#endif 
+\ No newline at end of file
++#endif 
+diff --git a/src/esp32cam.cpp b/src/esp32cam.cpp
+index 1318538..deca8f8 100644
+--- a/src/esp32cam.cpp
++++ b/src/esp32cam.cpp
+@@ -1,4 +1,5 @@
+ #include <Arduino.h>
++#include <WiFi.h>
+ #include <esp_camera.h>
+ #include "common.h"
+ #include "esp32cam.h"
+@@ -9,7 +10,7 @@
+ #include "drv/eeprom.h"
+ cameraClass *pCamera = NULL;
+ static const char *TAG = "cympleFace";
+-static const size_t MAX_DATA_LEN = CONFIG_TCP_MSS - sizeof(MSG_WLAN_IMAGE_S);
++static const size_t MAX_DATA_LEN = min((size_t)cameraClass::MAX_UDP_PACKET_LEN, (size_t)CONFIG_TCP_MSS) - sizeof(MSG_WLAN_IMAGE_V2_S);
+ 
+ uint8_t sanitizeDeviceFlag(uint8_t ucFlag){
+     if(ucFlag >= FLAG_MAX_E){
+@@ -33,8 +34,18 @@ cameraClass::cameraClass(){
+     if(ucFlags != storedFlag){
+         eepromApi::write(&ucFlags, OFFSET(EEPROM_DATA_S, ucFlags), sizeof(ucFlags));
+     }
+-    memset(aucTxBuffer, 0, sizeof(aucTxBuffer));
++    memset(aucPktBuffer, 0, sizeof(aucPktBuffer));
+     camera_config_t config = camconfig;
++    if(psramFound()){
++        config.fb_location = CAMERA_FB_IN_PSRAM;
++        config.fb_count = 3;
++        config.grab_mode = CAMERA_GRAB_LATEST;
++    }else{
++        config.fb_location = CAMERA_FB_IN_DRAM;
++        config.fb_count = 1;
++        config.grab_mode = CAMERA_GRAB_WHEN_EMPTY;
++    }
++
+     esp_err_t err = esp_camera_init(&config);
+     if (err != ESP_OK)
+     {
+@@ -66,73 +77,139 @@ cameraClass::cameraClass(){
+         s->set_dcw(s, 1);            // 0 = disable , 1 = enable
+         s->set_colorbar(s, 0);       // 0 = disable , 1 = enable
+         s->set_framesize(s, FRAMESIZE_QVGA);
+-        s->set_quality(s, 7);
++        s->set_quality(s, CAM_JPEG_QUALITY);
+         bValid = true;
+     }
+ }
++
+ int cameraClass::runFrame(){
+     if(!bValid){
+-        serial_writelog("Camera failed to init\r\n");
++        unsigned long now = millis();
++        if((int32_t)(now - ulLastErrLogMs) >= 1000){
++            ulLastErrLogMs = now;
++            serial_writelog("Camera failed to init\r\n");
++        }
+         return 1;
+     }
+-    MSG_WLAN_IMAGE_S *pstImgMsg = (MSG_WLAN_IMAGE_S *)aucTxBuffer;
++
+     camera_fb_t *pic = esp_camera_fb_get();
+     if(NULL == pic){
+-        serial_writelog("NULL == pic in cameraClass::runFrame\r\n");
++        unsigned long now = millis();
++        if((int32_t)(now - ulLastErrLogMs) >= 1000){
++            ulLastErrLogMs = now;
++            serial_writelog("NULL == pic in cameraClass::runFrame\r\n");
++        }
+         return 1;
+     }
++
+     size_t imgLen = pic->len;
+-    
+-    if(TRANSMIT_MODE_WIRELESS_E == g_transmitMode){
+-        MSG_WLAN_IMAGE_V2_S *pstImgMsg = (MSG_WLAN_IMAGE_V2_S *)aucTxBuffer;
+-        if(TX_BUFF_SIZE < sizeof(MSG_WLAN_IMAGE_V2_S) + imgLen){
+-            serial_writelog("TX buffer is not enough, img len:%u\n", imgLen);
+-            return 1;
++    if((0 == imgLen) || (imgLen > MAX_IMAGE_SIZE)){
++        unsigned long now = millis();
++        if((int32_t)(now - ulLastErrLogMs) >= 1000){
++            ulLastErrLogMs = now;
++            serial_writelog("Invalid img len:%u\r\n", (unsigned)imgLen);
+         }
+-        memcpy(pstImgMsg->aucData,  pic->buf, imgLen);
+         esp_camera_fb_return(pic);
+-        sendByWireless(pstImgMsg, imgLen, ucFlags);
++        return 1;
++    }
++
++    if(TRANSMIT_MODE_WIRELESS_E == g_transmitMode){
++        bool ok = sendByWireless(pic->buf, imgLen, ucFlags);
++        esp_camera_fb_return(pic);
++        if(!ok){
++            if(ucConsecutiveDropFrames < 250){
++                ucConsecutiveDropFrames++;
++            }
++            delay(min<uint8_t>(ucConsecutiveDropFrames, 4) * 2);
++            return 0;
++        }
++        ucConsecutiveDropFrames = 0;
+     }else if(TRANSMIT_MODE_WIRE_E == g_transmitMode){
+-        SERIAL_MSG_WLAN_PACKET_S *pstWlanPacketHdr = (SERIAL_MSG_WLAN_PACKET_S *)aucTxBuffer;
+-        MSG_WLAN_IMAGE_V2_S *pstImagePacket = (MSG_WLAN_IMAGE_V2_S *)pstWlanPacketHdr->aucData;
+-        memcpy(pstImagePacket->aucData,  pic->buf, imgLen);
++        sendByUsb(pic->buf, imgLen, ucFlags);
++        esp_camera_fb_return(pic);
++    }else{
+         esp_camera_fb_return(pic);
+-        sendByUsb(pstWlanPacketHdr, imgLen, ucFlags);
+     }
++
+     ucFrameIndex++;
+     return 0;
+ }
+ 
+-void cameraClass::sendByUsb(SERIAL_MSG_WLAN_PACKET_S *pstImgMsg, size_t imgLen, uint8_t ucDeviceFlag){
+-    setStreamTLV(pstImgMsg->tlv, SERIAL_MSG_WLAN_PACKET_E, imgLen + sizeof(MSG_WLAN_IMAGE_V2_S));
+-    MSG_WLAN_IMAGE_V2_S *pstwlanPacket = (MSG_WLAN_IMAGE_V2_S *)pstImgMsg->aucData;
+-    pstwlanPacket->tlv.uiType = MSG_IMAGE_V2_E;
+-    pstwlanPacket->tlv.uiLength = imgLen + sizeof(MSG_WLAN_IMAGE_V2_S) - sizeof(TLV_S);
+-    pstwlanPacket->ucDeviceFlag = ucDeviceFlag;
+-    pstwlanPacket->uiTotalLen = imgLen;
+-    pstwlanPacket->ucFrameIndex = ucFrameIndex;
+-    pstwlanPacket->uiOffset = 0;
+-    pstwlanPacket->uiDataLen = imgLen;
+-    Serial.write((const char*)pstImgMsg, imgLen + sizeof(SERIAL_MSG_WLAN_PACKET_S) + sizeof(MSG_WLAN_IMAGE_V2_S));
+-    return;
++void cameraClass::sendByUsb(const uint8_t *imgBuf, size_t imgLen, uint8_t ucDeviceFlag){
++    struct {
++        SERIAL_MSG_WLAN_PACKET_S usbHdr;
++        MSG_WLAN_IMAGE_V2_S imgHdr;
++    } hdr;
++    static_assert(sizeof(hdr) == sizeof(SERIAL_MSG_WLAN_PACKET_S) + sizeof(MSG_WLAN_IMAGE_V2_S),
++                  "Unexpected padding in USB packet header");
++
++    setStreamTLV(hdr.usbHdr.tlv, SERIAL_MSG_WLAN_PACKET_E, imgLen + sizeof(MSG_WLAN_IMAGE_V2_S));
++    hdr.imgHdr.tlv.uiType = MSG_IMAGE_V2_E;
++    hdr.imgHdr.tlv.uiLength = imgLen + sizeof(MSG_WLAN_IMAGE_V2_S) - sizeof(TLV_S);
++    hdr.imgHdr.ucDeviceFlag = ucDeviceFlag;
++    hdr.imgHdr.uiTotalLen = (uint16_t)imgLen;
++    hdr.imgHdr.ucFrameIndex = ucFrameIndex;
++    hdr.imgHdr.uiOffset = 0;
++    hdr.imgHdr.uiDataLen = (uint16_t)imgLen;
++    Serial.write((const uint8_t *)&hdr, sizeof(hdr));
++    Serial.write(imgBuf, imgLen);
+ }
+-void cameraClass::sendByWireless(MSG_WLAN_IMAGE_V2_S *pstImgMsg, size_t imgLen, uint8_t ucDeviceFlag){
+-    if(!pwlanMsgObj){
+-        return;
++
++bool cameraClass::sendByWireless(const uint8_t *imgBuf, size_t imgLen, uint8_t ucDeviceFlag){
++    if(!pwlanMsgObj || !pwlanMsgObj->isReadyToStream()){
++        return false;
+     }
+-    size_t copyLen = 0;
+-    int dataOffset = 0;
++
++    const unsigned long frameStartMs = millis();
++    bool hadRetry = false;
++    size_t dataOffset = 0;
++
+     while(imgLen > dataOffset){
+-        copyLen = min(MAX_DATA_LEN, imgLen - dataOffset);
+-        pstImgMsg = (MSG_WLAN_IMAGE_V2_S *)(aucTxBuffer + dataOffset);
++        if((millis() - frameStartMs) > 25){
++            usPacketPacingUs = min<uint16_t>(usPacketPacingUs + 100, 900);
++            return false;
++        }
++
++        size_t copyLen = min(MAX_DATA_LEN, imgLen - dataOffset);
++        MSG_WLAN_IMAGE_V2_S *pstImgMsg = (MSG_WLAN_IMAGE_V2_S *)aucPktBuffer;
+         pstImgMsg->tlv.uiType = MSG_IMAGE_V2_E;
+         pstImgMsg->tlv.uiLength = sizeof(MSG_WLAN_IMAGE_V2_S) + copyLen - sizeof(TLV_S);
+         pstImgMsg->ucDeviceFlag = ucDeviceFlag;
+-        pstImgMsg->uiTotalLen = imgLen;
++        pstImgMsg->uiTotalLen = (uint16_t)imgLen;
+         pstImgMsg->ucFrameIndex = ucFrameIndex;
+-        pstImgMsg->uiOffset = dataOffset;
+-        pstImgMsg->uiDataLen = copyLen;
+-        pwlanMsgObj->send(aucTxBuffer + dataOffset, sizeof(MSG_WLAN_IMAGE_V2_S) + copyLen);
++        pstImgMsg->uiOffset = (uint16_t)dataOffset;
++        pstImgMsg->uiDataLen = (uint16_t)copyLen;
++        memcpy(pstImgMsg->aucData, imgBuf + dataOffset, copyLen);
++
++        const size_t pktLen = sizeof(MSG_WLAN_IMAGE_V2_S) + copyLen;
++        bool sent = false;
++        for(uint8_t attempt = 0; attempt < 4; ++attempt){
++            if(pwlanMsgObj->send(aucPktBuffer, pktLen)){
++                sent = true;
++                break;
++            }
++            hadRetry = true;
++            if(!WiFi.isConnected() || ((millis() - frameStartMs) > 25)){
++                break;
++            }
++            vTaskDelay(1);
++        }
++
++        if(!sent){
++            usPacketPacingUs = min<uint16_t>(usPacketPacingUs + 150, 900);
++            return false;
++        }
++
+         dataOffset += copyLen;
++        if(dataOffset < imgLen){
++            delayMicroseconds(usPacketPacingUs);
++        }
++    }
++
++    if(hadRetry){
++        usPacketPacingUs = min<uint16_t>(usPacketPacingUs + 50, 800);
++    }else if(usPacketPacingUs > 250){
++        usPacketPacingUs = (usPacketPacingUs > 275) ? (usPacketPacingUs - 25) : 250;
+     }
+-}
+\ No newline at end of file
++    return true;
++}
+diff --git a/src/esp32cam.h b/src/esp32cam.h
+index 87bffc7..c1ebe38 100644
+--- a/src/esp32cam.h
++++ b/src/esp32cam.h
+@@ -14,17 +14,22 @@ void updateDeviceFlag(uint8_t ucFlag);
+ class cameraClass
+ {
+ public:
++  static constexpr size_t MAX_UDP_PACKET_LEN = 1400;
++  static constexpr size_t MAX_IMAGE_SIZE = 60000;
++
+   cameraClass();
+   int runFrame();
+   uint8_t ucFlags;
+ private:
+-  #define TX_BUFF_SIZE 40960
+-  uint8_t aucTxBuffer[TX_BUFF_SIZE];
++  uint8_t aucPktBuffer[MAX_UDP_PACKET_LEN];
+   bool bValid = false;
+   bool bParaInit = false;
+   uint8_t ucFrameIndex = 0;
+-  void sendByUsb(SERIAL_MSG_WLAN_PACKET_S *pstImgMsg, size_t imgLen, uint8_t ucDeviceFlag);
+-  void sendByWireless(MSG_WLAN_IMAGE_V2_S *pstImgMsg, size_t imgLen, uint8_t ucDeviceFlag);
++  uint16_t usPacketPacingUs = 300;
++  uint8_t ucConsecutiveDropFrames = 0;
++  unsigned long ulLastErrLogMs = 0;
++  void sendByUsb(const uint8_t *imgBuf, size_t imgLen, uint8_t ucDeviceFlag);
++  bool sendByWireless(const uint8_t *imgBuf, size_t imgLen, uint8_t ucDeviceFlag);
+ };
+ extern cameraClass *pCamera;
+-#endif
+\ No newline at end of file
++#endif
+diff --git a/src/main.cpp b/src/main.cpp
+index 9fd412b..e8dfb6a 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -30,8 +30,8 @@ void loop() {
+     return;
+   }
+   if(pCamera->runFrame()){
+-    delay(1000);
++    delay(10);
+     return;
+   }
+-  delay(5);
++  vTaskDelay(1);
+ }
+diff --git a/src/serialMsg.cpp b/src/serialMsg.cpp
+index 9831b3d..eeb3ae5 100644
+--- a/src/serialMsg.cpp
++++ b/src/serialMsg.cpp
+@@ -1,4 +1,6 @@
+ #include <WiFi.h>
++#include <freertos/FreeRTOS.h>
++#include <freertos/semphr.h>
+ #include "serialMsg.h"
+ #include "wlanMsg.h"
+ #include "drv/eeprom.h"
+@@ -7,7 +9,7 @@
+ #define SERIAL_TIMEOUT 200
+ serialClass *pserialObj = NULL;
+ #define LOG_BUFF_SIZE 256
+-static uint8_t acSerialLogbuffer[LOG_BUFF_SIZE];
++static SemaphoreHandle_t s_logMutex = NULL;
+ 
+ // 日志消息
+ typedef struct {
+@@ -20,19 +22,41 @@ typedef struct {
+ 
+ 
+ void serial_writelog(const char *format, ...) {
+-    SERIAL_MSG_LOG_S *pTmp = (SERIAL_MSG_LOG_S *)acSerialLogbuffer;
++    uint8_t logBuffer[LOG_BUFF_SIZE];
++    SERIAL_MSG_LOG_S *pTmp = (SERIAL_MSG_LOG_S *)logBuffer;
+     pTmp->logLevel = 0;
+     pTmp->ucDeviceFlag = 0;
++
++    const int16_t maxPayload = (int16_t)(LOG_BUFF_SIZE - sizeof(SERIAL_MSG_LOG_S));
+     va_list args;
+     va_start(args, format);
+-    int16_t logSize = vsnprintf(pTmp->data, LOG_BUFF_SIZE - sizeof(SERIAL_MSG_LOG_S), format, args);
++    int logSize = vsnprintf(pTmp->data, maxPayload, format, args);
+     va_end(args);
+-    set_stream_tlv(&pTmp->tlv, SERIAL_MSG_LOG_E, logSize + sizeof(SERIAL_MSG_LOG_S) - sizeof(STREAM_TLV_S));
+-    pTmp->logLength = logSize;
+-    Serial.write(acSerialLogbuffer, logSize + sizeof(SERIAL_MSG_LOG_S));
++
++    if(logSize < 0){
++        return;
++    }
++    if(logSize >= maxPayload){
++        logSize = maxPayload - 1;
++    }
++
++    set_stream_tlv(&pTmp->tlv, SERIAL_MSG_LOG_E, (uint16_t)(logSize + sizeof(SERIAL_MSG_LOG_S) - sizeof(STREAM_TLV_S)));
++    pTmp->logLength = (uint16_t)logSize;
++
++    if(NULL != s_logMutex){
++        if(xSemaphoreTake(s_logMutex, pdMS_TO_TICKS(50)) == pdTRUE){
++            Serial.write(logBuffer, (size_t)logSize + sizeof(SERIAL_MSG_LOG_S));
++            xSemaphoreGive(s_logMutex);
++        }
++    }else{
++        Serial.write(logBuffer, (size_t)logSize + sizeof(SERIAL_MSG_LOG_S));
++    }
+ }
+ 
+ serialClass::serialClass(){
++    if(NULL == s_logMutex){
++        s_logMutex = xSemaphoreCreateMutex();
++    }
+     memset(acSerialRxBuffer, 0, sizeof(acSerialRxBuffer));
+     Serial.begin(115200);
+     serial_writelog("\n\nProject cympleEye\nContributor: Dominocs\nGithub & BiliBili & Vrc: Dominocs\nEmail: 1030487127@qq.com Version:%s\n", VERSION_STR);
+@@ -70,7 +94,7 @@ bool serialClass::getSerialMsgHead()
+ void serialClass::serialMsgCallback(uint16_t type, uint16_t len){
+     switch(type){
+         case SERIAL_MSG_REQ_DEVICEINFO_E:
+-        serial_writelog("\n\nProject cympleEye\nContributor: Dominocs\nGithub & BiliBili & Vrc: Dominocs\nEmail: 1030487127@qq.com Version:%s\n", VERSION_STR);
++            serial_writelog("\n\nProject cympleEye\nContributor: Dominocs\nGithub & BiliBili & Vrc: Dominocs\nEmail: 1030487127@qq.com Version:%s\n", VERSION_STR);
+             if(WiFi.isConnected()){
+                 serial_writelog("Ip address:%s\n", WiFi.localIP().toString().c_str());
+             }
+@@ -80,7 +104,13 @@ void serialClass::serialMsgCallback(uint16_t type, uint16_t len){
+                 serial_writelog("Sizeof SERIAL_MSG_WIFICONFIG_S dismatch: rcv: %u, local %u\r\n", len, sizeof(SERIAL_MSG_WIFICONFIG_S));
+             }else{
+                 SERIAL_MSG_WIFICONFIG_S *tmp = (SERIAL_MSG_WIFICONFIG_S *)(acSerialRxBuffer + usSerialRxDataOffset);
+-                pwlanMsgObj->connect(tmp->acSSID, tmp->acPassword);
++                char ssidBuf[SSID_LENGTH + 1];
++                char passBuf[WIFI_PASSWORD_LENGTH + 1];
++                memcpy(ssidBuf, tmp->acSSID, SSID_LENGTH);
++                ssidBuf[SSID_LENGTH] = '\0';
++                memcpy(passBuf, tmp->acPassword, WIFI_PASSWORD_LENGTH);
++                passBuf[WIFI_PASSWORD_LENGTH] = '\0';
++                pwlanMsgObj->connect(ssidBuf, passBuf);
+             }
+             break;
+         case SERIAL_MSG_POSITION_CFG_E:
+@@ -108,12 +138,22 @@ void serialClass::runFrame(unsigned long currentT){
+         bRcvSerialHdr = false;
+     }
+     timer = currentT;
++
++    if(usSerialRxDataOffset > 0){
++        if(usSerialRxDataLen > 0){
++            memmove(acSerialRxBuffer, acSerialRxBuffer + usSerialRxDataOffset, usSerialRxDataLen);
++        }
++        usSerialRxDataOffset = 0;
++    }
+     
+     /* 读取可用数据到缓冲区 */
+-    int availableBytes = Serial.available();
+-    int readBytes = Serial.readBytes(acSerialRxBuffer + usSerialRxDataLen, 
+-                                    min(availableBytes, SERIAL_RX_BUFF_SIZE - usSerialRxDataLen));
+-    usSerialRxDataLen += readBytes;
++    size_t tailPos = (size_t)usSerialRxDataOffset + (size_t)usSerialRxDataLen;
++    if(tailPos < SERIAL_RX_BUFF_SIZE){
++        int availableBytes = Serial.available();
++        size_t toRead = min((size_t)availableBytes, (size_t)SERIAL_RX_BUFF_SIZE - tailPos);
++        size_t readBytes = Serial.readBytes(acSerialRxBuffer + tailPos, toRead);
++        usSerialRxDataLen += (uint16_t)readBytes;
++    }
+     
+     /* 处理接收到的数据 */
+     while(usSerialRxDataLen >= SERIAL_MIN_SIZE){
+diff --git a/src/wifiUser.cpp b/src/wifiUser.cpp
+index e6571d6..8ca6a4f 100644
+--- a/src/wifiUser.cpp
++++ b/src/wifiUser.cpp
+@@ -145,16 +145,13 @@ void handleConfigWifi()               //返回http状态
+   updateDeviceFlag(deviceFlag);
+   serial_writelog("device flag:%u\r\n", deviceFlag);
+   server.send(200, "text/html", "<meta charset='UTF-8'>SSID: " + wifi_ssid + "<br />password:" + wifi_pass + "<br />device type:" + String(getDeviceFlagLabel(deviceFlag)) + "<br />已取得WiFi信息,正在尝试连接,请手动关闭此页面。"); //返回保存成功页面
+-  WiFi.softAPdisconnect(true);     //参数设置为true，设备将直接关闭接入点模式，即关闭设备所建立的WiFi网络。
++  delay(100);
++  dnsServer.stop();
++  MDNS.end();
+   server.close();                  //关闭web服务
+- 
+-  if (WiFi.status() != WL_CONNECTED)    //wifi没有连接成功
+-  {
+-    pwlanMsgObj->connect(wifi_ssid.c_str(), wifi_pass.c_str());
+-  } 
+-  else {
+-    serial_writelog("提交的配置信息自动连接成功..\r\n");
+-  }
++  WiFi.softAPdisconnect(true);     //参数设置为true，设备将直接关闭接入点模式，即关闭设备所建立的WiFi网络。
++
++  pwlanMsgObj->exitApAndConnect(wifi_ssid.c_str(), wifi_pass.c_str());
+ }
+  
+ /*
+@@ -209,10 +206,11 @@ bool scanWiFi() {
+   // 扫描附近WiFi
+   int n = WiFi.scanNetworks();
+   serial_writelog("scan done\r\n");
+-  if (n == 0) {
++  if (n <= 0) {
+     serial_writelog("no networks found\r\n");
+     scanNetworksID += "<option>no networks found</option>";
+     scanNetworksID += "</datalist>";
++    WiFi.scanDelete();
+     return false;
+   } else {
+     Serial.print(n);
+@@ -230,6 +228,7 @@ bool scanWiFi() {
+       delay(10);
+     }
+     scanNetworksID += "</datalist>";
++    WiFi.scanDelete();
+     return true;
+   }
+ }
+diff --git a/src/wlanMsg.cpp b/src/wlanMsg.cpp
+index e0804d1..dc2e5b3 100644
+--- a/src/wlanMsg.cpp
++++ b/src/wlanMsg.cpp
+@@ -1,4 +1,7 @@
+ #include <AsyncUDP.h>
++#include <string.h>
++#include <freertos/FreeRTOS.h>
++#include <freertos/portmacro.h>
+ #include "common.h"
+ #include "drv/eeprom.h"
+ #include "drv/network.h"
+@@ -14,23 +17,44 @@ IPAddress remoteAddr;
+ bool bHeartbeatTimeout = true;
+ unsigned long heartBeatTimer = 0;
+ #define AP_NAME "Cymple_Face"
++
++static portMUX_TYPE s_wlanMux = portMUX_INITIALIZER_UNLOCKED;
++
++static void onWiFiEvent(WiFiEvent_t event){
++    switch(event){
++        case ARDUINO_EVENT_WIFI_STA_CONNECTED:
++        case ARDUINO_EVENT_WIFI_STA_GOT_IP:
++            WiFi.setSleep(false);
++            esp_wifi_set_ps(WIFI_PS_NONE);
++            break;
++        default:
++            break;
++    }
++}
++
+ static void onPacketCallBack(AsyncUDPPacket packet){
+-    if(!packet.available()){
++    if(!packet.available() || packet.length() < sizeof(TLV_S)){
+         return;
+     }
+-    TLV_S *pstMsgHdr = (TLV_S *)packet.data();
+-    int msgLen = packet.length();
+-    switch(pstMsgHdr->uiType){
++    TLV_S msgHdr;
++    memcpy(&msgHdr, packet.data(), sizeof(msgHdr));
++    switch(msgHdr.uiType){
+         case MSG_SERVER_HEARTBEAT_E:
+         case MSG_SERVER_UNICAST_HEARTBEAT_E:
+-            heartBeatTimer = millis();
+-            bHeartbeatTimeout = false;
+-            remoteAddr = packet.remoteIP();
++        {
++            IPAddress srcIp = packet.remoteIP();
++            if((srcIp != INADDR_NONE) && ((uint32_t)srcIp != 0)){
++                portENTER_CRITICAL(&s_wlanMux);
++                heartBeatTimer = millis();
++                bHeartbeatTimeout = false;
++                remoteAddr = srcIp;
++                portEXIT_CRITICAL(&s_wlanMux);
++            }
+             break;
++        }
+         case MSG_REQ_CERTIFICATION_E:
+-            break;    
++            break;
+         default:
+-            serial_writelog("Invalid msg type%u, msg len:%d\n", pstMsgHdr->uiType, msgLen);
+             break;
+     }
+ }
+@@ -42,14 +66,23 @@ wlanMsgClass::wlanMsgClass(){
+     eepromApi::read(acPassword, OFFSET(EEPROM_DATA_S, acPassword), sizeof(acPassword));
+     acSSID[SSID_LENGTH - 1] = '\0';
+     acPassword[WIFI_PASSWORD_LENGTH - 1] = '\0';
++
++    portENTER_CRITICAL(&s_wlanMux);
+     remoteAddr = INADDR_NONE;
++    bHeartbeatTimeout = true;
++    heartBeatTimer = 0;
++    portEXIT_CRITICAL(&s_wlanMux);
++
++    WiFi.onEvent(onWiFiEvent);
+     WiFi.mode(WIFI_STA);
+     WiFi.persistent(false);
+-    // if(ESP_OK != esp_wifi_set_max_tx_power(WIFI_MAX_TX_POWER)){
+-    //     serial_writelog("Failed to config wifi max tx power.");
+-    // }
++    WiFi.setSleep(false);
++    esp_wifi_set_ps(WIFI_PS_NONE);
++    WiFi.setAutoReconnect(true);
++
+     while (!udpClient.listen(CYMPLEFACE_CAM_PORT)) //等待udp监听设置成功
+     {
++        delay(10);
+     }
+     udpClient.onPacket(onPacketCallBack);
+     if(acSSID[0] != 0){
+@@ -58,30 +91,53 @@ wlanMsgClass::wlanMsgClass(){
+ }
+ 
+ void wlanMsgClass::connect(const char *SSID, const char *password){
+-    bool ret = false;
+-    if(0 == SSID[0]){
++    if(NULL == SSID || 0 == SSID[0]){
+         serial_writelog("SSID missing\r\n");
++        return;
+     }
+-    if(0 != strcmp(SSID, acSSID)){
+-        ret = true;
+-        strncpy(acSSID, SSID, SSID_LENGTH);
+-        eepromApi::write((void *)SSID, OFFSET(EEPROM_DATA_S, acSSID), SSID_LENGTH);
++    const char *safePass = (NULL != password) ? password : "";
++    bool changed = false;
++    if(0 != strncmp(SSID, acSSID, SSID_LENGTH - 1)){
++        changed = true;
++        memset(acSSID, 0, sizeof(acSSID));
++        strncpy(acSSID, SSID, SSID_LENGTH - 1);
++        eepromApi::write(acSSID, OFFSET(EEPROM_DATA_S, acSSID), SSID_LENGTH);
+     }
+-    if(0 != strcmp(password, acPassword)){
+-        ret = true;
+-        strncpy(acPassword, password, WIFI_PASSWORD_LENGTH);
+-        eepromApi::write((void *)password, OFFSET(EEPROM_DATA_S, acPassword), WIFI_PASSWORD_LENGTH);
++    if(0 != strncmp(safePass, acPassword, WIFI_PASSWORD_LENGTH - 1)){
++        changed = true;
++        memset(acPassword, 0, sizeof(acPassword));
++        strncpy(acPassword, safePass, WIFI_PASSWORD_LENGTH - 1);
++        eepromApi::write(acPassword, OFFSET(EEPROM_DATA_S, acPassword), WIFI_PASSWORD_LENGTH);
+     }
+-    if((ret || !WiFi.isConnected()) && (0 != acSSID[0])){
++    if((changed || !WiFi.isConnected()) && (0 != acSSID[0])){
+         serial_writelog("Connecting to %s\n", acSSID);
+-        networkApi::connect(acSSID, acPassword);
++        networkApi::beginConnect(acSSID, acPassword);
++        connectInProgress = true;
++        lastConnectAttemptMs = millis();
+     }
+ }
+ 
+ 
+ void wlanMsgClass::connect(){
++    if(0 == acSSID[0]){
++        return;
++    }
+     serial_writelog("Connecting to %s\n", acSSID);
+-    networkApi::connect(acSSID, acPassword);
++    networkApi::beginConnect(acSSID, acPassword);
++    connectInProgress = true;
++    lastConnectAttemptMs = millis();
++}
++
++void wlanMsgClass::exitApAndConnect(const char *SSID, const char *password){
++    inApMode = false;
++    tryConCount = 0;
++    connectInProgress = false;
++    WiFi.mode(WIFI_STA);
++    WiFi.persistent(false);
++    WiFi.setSleep(false);
++    esp_wifi_set_ps(WIFI_PS_NONE);
++    WiFi.setAutoReconnect(true);
++    connect(SSID, password);
+ }
+ 
+ void wlanMsgClass::APMode(){
+@@ -92,50 +148,105 @@ void wlanMsgClass::APMode(){
+     wifiConfig();
+ }
+ 
+-void wlanMsgClass::send(uint8_t *data, size_t len, IPAddress ip, uint16_t port){
++bool wlanMsgClass::send(const uint8_t *data, size_t len, IPAddress ip, uint16_t port){
++    if(NULL == data || 0 == len){
++        return false;
++    }
+     if(len > CONFIG_TCP_MSS){
+-        serial_writelog("wlanMsgClass::send: data too large:%u\n", len);
+-        return;
++        serial_writelog("wlanMsgClass::send: data too large:%u\n", (unsigned)len);
++        return false;
+     }
+-    udpClient.writeTo(data, len, ip, port);
++    if(!WiFi.isConnected()){
++        return false;
++    }
++    return udpClient.writeTo(data, len, ip, port) == len;
+ }
+ 
+-void wlanMsgClass::send(uint8_t *data, size_t len){
+-    if(INADDR_NONE !=remoteAddr){
+-        send(data, len, remoteAddr, CYMPLEFACE_SERVER_PORT);
++bool wlanMsgClass::send(const uint8_t *data, size_t len){
++    IPAddress target;
++    portENTER_CRITICAL(&s_wlanMux);
++    target = remoteAddr;
++    portEXIT_CRITICAL(&s_wlanMux);
++
++    if((INADDR_NONE == target) || (0 == (uint32_t)target)){
++        return false;
+     }
+-    
++    return send(data, len, target, CYMPLEFACE_SERVER_PORT);
++}
++
++bool wlanMsgClass::isReadyToStream() const{
++    if(inApMode || !WiFi.isConnected()){
++        return false;
++    }
++    bool hbTimeout;
++    IPAddress target;
++    portENTER_CRITICAL(&s_wlanMux);
++    hbTimeout = bHeartbeatTimeout;
++    target = remoteAddr;
++    portEXIT_CRITICAL(&s_wlanMux);
++    return !hbTimeout && (INADDR_NONE != target) && (0 != (uint32_t)target);
+ }
+ 
+ int wlanMsgClass::runFrame(unsigned long currentT){
+-    if(tryConCount > 2){
+-        if(3 == tryConCount){
+-            serial_writelog("Wating to config WIFI\r\n");
+-            APMode();
+-            tryConCount++;
+-        }
++    if(inApMode){
+         checkDNS_HTTP();                  //检测客户端DNS&HTTP请求，也就是检查配网页面那部分
+-        delay(30);
++        delay(20);
+         return 1;
+     }
+-    long long deltaT = (long long)currentT - heartBeatTimer;
+-    deltaT = abs(deltaT);
+-    if((!bHeartbeatTimeout) && (deltaT > WLAN_HEARTBEAT_TIMEOUT)){
++
++    if(!WiFi.isConnected()){
++        portENTER_CRITICAL(&s_wlanMux);
+         bHeartbeatTimeout = true;
+-    }
+-    if(bHeartbeatTimeout){
+-        if(!WiFi.isConnected()){
+-            serial_writelog("Wlan disconnected\r\n");
+-            tryConCount++;
+-            connect();
+-            delay(3000);
++        portEXIT_CRITICAL(&s_wlanMux);
++
++        if((0 == acSSID[0]) || (!hasEverConnected && (tryConCount >= 3))){
++            serial_writelog("Waiting to config WIFI\r\n");
++            APMode();
++            inApMode = true;
+             return 1;
++        }
++
++        if(!connectInProgress || ((int32_t)(currentT - lastConnectAttemptMs) >= 8000)){
++            if(tryConCount < 250){
++                tryConCount++;
++            }
++            serial_writelog("Wlan disconnected, reconnecting...\r\n");
++            connect();
++        }
++        delay(20);
++        return 1;
++    }
++
++    tryConCount = 0;
++    connectInProgress = false;
++    hasEverConnected = true;
++
++    bool hbTimeout;
++    unsigned long lastHb;
++    portENTER_CRITICAL(&s_wlanMux);
++    hbTimeout = bHeartbeatTimeout;
++    lastHb = heartBeatTimer;
++    portEXIT_CRITICAL(&s_wlanMux);
++
++    int32_t deltaT = (int32_t)(millis() - lastHb);
++    if((!hbTimeout) && (deltaT > (int32_t)WLAN_HEARTBEAT_TIMEOUT)){
++        portENTER_CRITICAL(&s_wlanMux);
++        if(!bHeartbeatTimeout && ((int32_t)(millis() - heartBeatTimer) > (int32_t)WLAN_HEARTBEAT_TIMEOUT)){
++            bHeartbeatTimeout = true;
++            hbTimeout = true;
+         }else{
++            hbTimeout = bHeartbeatTimeout;
++        }
++        portEXIT_CRITICAL(&s_wlanMux);
++    }
++
++    if(hbTimeout){
++        if((int32_t)(currentT - lastStatusLogMs) >= 2000){
++            lastStatusLogMs = currentT;
+             serial_writelog("Heartbeat timeout\r\n");
+-            delay(1000);
+-            return 1;
+         }
++        delay(10);
++        return 1;
+     }
+     return 0;
+ }
+-
+diff --git a/src/wlanMsg.h b/src/wlanMsg.h
+index cab65d6..419fd24 100644
+--- a/src/wlanMsg.h
++++ b/src/wlanMsg.h
+@@ -63,17 +63,24 @@ private:
+     uint32_t uiTxBufferSize = 0;
+     AsyncUDP udpClient;
+     bool isConnected = false;
+-    
++    bool hasEverConnected = false;
++    bool inApMode = false;
++    bool connectInProgress = false;
++    unsigned long lastConnectAttemptMs = 0;
++    unsigned long lastStatusLogMs = 0;
++
+ public:
+     uint8_t tryConCount = 0;
+     wlanMsgClass();
+     void connect(const char *SSID, const char *password);
+     void connect();
+-    void send(uint8_t *data, size_t len, IPAddress ip, uint16_t port);
+-    void send(uint8_t *data, size_t len);
++    void exitApAndConnect(const char *SSID, const char *password);
++    bool send(const uint8_t *data, size_t len, IPAddress ip, uint16_t port);
++    bool send(const uint8_t *data, size_t len);
++    bool isReadyToStream() const;
+     int runFrame(unsigned long currentT);
+     void APMode();
+ };
+ static IPAddress apIP(192, 168, 4, 1);            //设置AP的IP地址
+ extern wlanMsgClass *pwlanMsgObj;
+-#endif
+\ No newline at end of file
++#endif

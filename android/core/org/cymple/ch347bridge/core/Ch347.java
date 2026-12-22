@@ -1,0 +1,24 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+package org.cymple.ch347bridge.core;
+import java.io.*;
+import java.util.function.Consumer;
+public final class Ch347 implements AutoCloseable {
+ public interface Clock {long ms();void pause(long ms)throws IOException;}
+ public static final Clock REAL=new Clock(){public long ms(){return System.nanoTime()/1000000;}public void pause(long n)throws IOException{try{Thread.sleep(n);}catch(InterruptedException e){Thread.currentThread().interrupt();throw new IOException("CANCELLED",e);}}};
+ private final UsbTransport usb;private final Clock clock;private final Consumer<String> log;private boolean configured,first=true;private int configPollutions;
+ public int configPollutions(){return configPollutions;}
+ public boolean configPollutionFatal(){return configPollutions>=2;}
+ private boolean fullDuplex;
+ public Ch347 useFullDuplex(){fullDuplex=true;return this;}
+ public Ch347(UsbTransport u,Clock c,Consumer<String> l){usb=u;clock=c;log=l;}
+ void write(byte[] b)throws IOException{if(!usb.alive())throw new IOException("DETACHED");if(usb.write(b,1000)!=b.length)throw new IOException("USB_SHORT_WRITE");}
+ public void configure(boolean strict,int quiet,int deadline)throws IOException{
+ if(strict)throw new IOException("ACK_PROFILE_UNVERIFIED_STRICT");if(quiet<100||quiet>500||deadline<1000||deadline>5000||deadline<=quiet)throw new IOException("ACK_PROFILE_RANGE");
+ try{write(Ch347Packets.cs(-1));byte[] config=Ch347Packets.config();if(fullDuplex){config[15]=24;log.accept("SPI_7_5MHZ C2_AUTO_CS");}write(config);long start=clock.ms(),last=start;byte[] ack=new byte[29],read=new byte[30];int count=0;log.accept("ACK_BOUNDARY_EXPERIMENTAL quiet="+quiet+" deadline="+deadline);
+ while(true){long now=clock.ms();if(now-start>=deadline)throw new IOException("CONFIG_DEADLINE");if(count>=4&&now-last>=quiet){configured=true;log.accept("ACK_QUIET_COMPLETE bytes="+count+" elapsed="+(now-start));if(fullDuplex)readConfiguration();return;}int wait=(int)Math.max(1,Math.min(deadline-(now-start),count>=4?quiet-(now-last):deadline-(now-start)));int n=usb.read(read,wait);if(!usb.alive())throw new IOException("DETACHED");if(n<0)throw new IOException("USB_IO_AMBIGUOUS");if(n==0)continue;if(count+n>29)throw new IOException("ACK_OVERFLOW");System.arraycopy(read,0,ack,count,n);count+=n;last=clock.ms();log.accept("ACK_CHUNK bytes="+n+" total="+count+" at="+(last-start));if(count>=4&&((ack[0]&255)!=0xc0||ack[3]!=0))throw new IOException("ACK_STATUS");}
+ }catch(IOException|RuntimeException e){if(e instanceof IllegalArgumentException){configPollutions++;log.accept("LATE_CONFIG_BYTES pollution="+configPollutions);}close();throw e;}}
+ private void readConfiguration()throws IOException{write(new byte[]{(byte)0xca,1,0,1});ByteArrayOutputStream bytes=new ByteArrayOutputStream();byte[] b=new byte[64];long end=clock.ms()+1000;while(bytes.size()<29){int left=(int)(end-clock.ms());if(left<=0)throw new IOException("CONFIG_READBACK_TIMEOUT");int n=usb.read(b,left);if(n<=0)throw new IOException("CONFIG_READBACK_NO_PROGRESS");bytes.write(b,0,n);if(bytes.size()>29)throw new IOException("CONFIG_READBACK_OVERFLOW");}byte[] actual=bytes.toByteArray();if((actual[0]&255)!=0xca||actual[1]!=26||actual[2]!=0)throw new IOException("CONFIG_READBACK_HEADER");log.accept("CONFIG_WIRE_READBACK "+Wire.hex(actual));}
+ private byte[] select(int eye,boolean active){byte[] b=new byte[13];b[0]=(byte)0xc1;b[1]=10;b[eye==0?3:8]=(byte)(active?0xa0:0xe0);return b;}
+ public byte[] slot(int eye)throws IOException{if(!configured)throw new IOException("NOT_CONFIGURED");IOException failure=null;byte[] result=null;try{byte[] request;if(fullDuplex){request=new byte[272];System.arraycopy(select(eye,true),0,request,0,13);request[13]=(byte)0xc2;request[15]=1;}else{write(Ch347Packets.cs(eye));request=Ch347Packets.read();}write(request);UsbReplyAssembler parser=new UsbReplyAssembler(fullDuplex?0xc2:0xc3);byte[] b=new byte[510];long deadline=clock.ms()+1000;while(!parser.complete()){int left=(int)(deadline-clock.ms());if(left<=0)throw new IOException("USB_SLOT_TIMEOUT");int n=usb.read(b,Math.min(1000,left));if(n<=0)throw new IOException("USB_SLOT_NO_PROGRESS");parser.feed(b,n);}result=parser.finish();first=false;}catch(IllegalArgumentException e){failure=new IOException(first?"LATE_CONFIG_BYTES: "+e.getMessage():e.getMessage(),e);if(first){configPollutions++;log.accept("LATE_CONFIG_BYTES pollution="+configPollutions);}}catch(IOException e){failure=e;}finally{try{if(!fullDuplex||failure!=null)write(fullDuplex?select(eye,false):Ch347Packets.cs(-1));}catch(IOException e){if(failure==null)failure=e;}if(failure!=null&&!usb.alive())close();}if(failure!=null)throw failure;return result;}
+ public void close(){if(configured&&fullDuplex)try{write(Ch347Packets.cs(-1));}catch(IOException ignored){}configured=false;usb.close();}
+}

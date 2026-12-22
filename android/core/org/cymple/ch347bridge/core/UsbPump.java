@@ -1,0 +1,11 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+package org.cymple.ch347bridge.core;
+import java.io.*;import java.util.function.*;
+/** Shared by APK and JVM CLI: actual CH347 command path -> slot codec -> bounded network queue. */
+public final class UsbPump implements Runnable {
+ private final Ch347 ch;private final BoundedFrameQueue q;private final BooleanSupplier cancelled;private final Consumer<String> log;public long frames,slots,errors;public boolean fatalConfigPollution;
+ private int eyeMask=3;
+ public UsbPump onlyLeft(){eyeMask=1;return this;}
+ public UsbPump(Ch347 c,BoundedFrameQueue queue,BooleanSupplier stop,Consumer<String> l){ch=c;q=queue;cancelled=stop;log=l;}
+ public void run(){SpiFrameAssembler[] a={new SpiFrameAssembler(0,log),new SpiFrameAssembler(1,log)};EyeScheduler scheduler=new EyeScheduler(System.nanoTime()/1000);long leftReady=System.nanoTime()/1000+50000,metricsAt=leftReady,readNs=0,parseNs=0,measuredSlots=0;try{while(!cancelled.getAsBoolean()){long now=System.nanoTime()/1000;for(SpiFrameAssembler p:a)p.expire(now);int eye=eyeMask==1?(now-leftReady>=0?0:-1):scheduler.select(now);if(eye<0){Ch347.REAL.pause(1);continue;}boolean good=false;try{long before=System.nanoTime();byte[] slot=ch.slot(eye);long read=System.nanoTime();readNs+=read-before;measuredSlots++;slots++;try{Frame f=a[eye].accept(slot,System.nanoTime()/1000);parseNs+=System.nanoTime()-read;good=true;if(f!=null&&!cancelled.getAsBoolean()){q.offer(f);frames++;}}catch(IllegalArgumentException e){errors++;log.accept("SLOT_REJECT eye="+eye+" "+e.getMessage()+" head="+Wire.hex(java.util.Arrays.copyOf(slot,Math.min(16,slot.length))));}}catch(IOException e){errors++;log.accept("EYE_SLOT_ERROR eye="+eye+" "+e.getMessage());if(ch.configPollutionFatal()){fatalConfigPollution=true;log.accept("CONFIG_POLLUTION_ERROR");break;}}finally{scheduler.completed(eye,System.nanoTime()/1000,good);if(eyeMask==1)leftReady=System.nanoTime()/1000+(good?0:10000);if(now-metricsAt>=5000000){log.accept("USB_METRICS frames="+frames+" slots="+measuredSlots+" read_us="+(measuredSlots==0?0:readNs/measuredSlots/1000)+" parse_us="+(measuredSlots==0?0:parseNs/measuredSlots/1000)+" errors="+errors);metricsAt=now;readNs=parseNs=measuredSlots=0;}}}}catch(Exception e){if(!cancelled.getAsBoolean())log.accept("USB_ERROR "+e);throw new RuntimeException(e);}finally{ch.close();}}
+}
