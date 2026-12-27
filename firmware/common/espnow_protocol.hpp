@@ -6,7 +6,10 @@
 
 namespace bridge {
 
-constexpr uint8_t ESPNOW_DIRECT_CHANNEL = 1;
+#ifndef ESPNOW_DIRECT_CHANNEL_NUM
+#define ESPNOW_DIRECT_CHANNEL_NUM 6
+#endif
+constexpr uint8_t ESPNOW_DIRECT_CHANNEL = ESPNOW_DIRECT_CHANNEL_NUM;
 constexpr uint32_t DONGLE_BEACON_MAGIC = 0x32444543U; // "CED2" LE
 constexpr uint32_t ESPNOW_VIDEO_MAGIC = 0x324E4543U;  // "CEN2" LE
 constexpr uint32_t USB_VIDEO_MAGIC = 0x32555943U;     // "CYU2" LE

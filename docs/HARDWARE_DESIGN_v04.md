@@ -1,6 +1,7 @@
 # CympleFaceTracking + SmolSlime PD Hub 设计文档（v0.4 紧凑量产版）
 
 > **版本状态**：已完成 `v0.4` 独立审查全部阻塞项（B1–B4）与警告项（W1–W5）修复；EasyEDA Pro `PCB1` 复核 **`DRC 0 错误 / 0 警告 / 0 未布线`**，新版 Gerber 已触发导出（`186,437 bytes`）；两件外壳 STL 实测 **`non_manifold = 0, open_edges = 0`**。  
+> **已打板 ESP32-S3 SuperMini 补救**：详见 [`S3_SUPERMINI_FIX_v04.md`](S3_SUPERMINI_FIX_v04.md)（ESP-NOW 切 **信道 `6`** + 显式 `nvs_flash_init()`、`8.5 dBm` 降功率、`160 MHz`、关 `GPIO 48` LED、`CN` `1–13` 信道、`S3_A.1/2` 补 `100 µF` 电容与 3 种天线改法）。  
 > **适用范围**：**仅适配 Meta Quest 2**（最高 **5V / 3A = 15W**），不适配 Quest 3。  
 > **工程标识**：EasyEDA Pro `4.1.128` 工程 `CympleFaceTracking_PDHub_v03`（UUID: `98c1f1baca5daa55aee668470916397d656523eef0ffa902ad99c73b269f3674`）｜原理图 `P1`（`12c80553b7bf0626`）｜PCB `PCB1`（`c3341d439882ec68`）。
 

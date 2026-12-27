@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // CympleFaceTracking + SmolSlime PD Hub v0.4 — ESP32-S3 Super Mini firmware
-//   - ESP-NOW RX (Ch 1): dual-eye Cymple V2 video -> USB "CYU2" + stats "CYS2"
+//   - ESP-NOW RX (Ch 6 default): dual-eye Cymple V2 video -> USB "CYU2" + stats "CYS2"
 //   - SPI2 DMA Slave (GPIO10..13): ping-pong persistent txns for nRF52840 -> USB "CYT2"
 //   - I2C FUSB302BMPX (GPIO4/5/6, EN=GPIO7, ADC=GPIO9): Quest 2 PR_SWAP 5V/3A -> USB "CYP2"
 #include <Arduino.h>
@@ -10,6 +10,7 @@
 #include <esp_log.h>
 #include <esp_now.h>
 #include <esp_wifi.h>
+#include <nvs_flash.h>
 #include <esp32-hal-tinyusb.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
@@ -35,6 +36,29 @@ constexpr int PIN_SPI_CS      = 10;
 constexpr int PIN_SPI_MOSI    = 11;
 constexpr int PIN_SPI_SCK     = 12;
 constexpr int PIN_SPI_MISO    = 13;
+
+// --- ESP32-S3 SuperMini RF & Thermal Tuning (overridable via -D flags) ---
+// esp_wifi_set_max_tx_power units are 0.25 dBm: 34 = 8.5 dBm, 40 = 10 dBm, 44 = 11 dBm, 80 = 20 dBm.
+// Lowering TX power reduces ME6217C33 LDO heating, voltage droop, and ceramic-antenna mismatch loss.
+#ifndef DONGLE_TX_POWER_QDBM
+#define DONGLE_TX_POWER_QDBM 34
+#endif
+// Manual 2.4 GHz country/channel policy (CN channels 1..13) to match local routers.
+#ifndef DONGLE_WIFI_COUNTRY_CC
+#define DONGLE_WIFI_COUNTRY_CC "CN"
+#endif
+#ifndef DONGLE_WIFI_SCHAN
+#define DONGLE_WIFI_SCHAN 1
+#endif
+#ifndef DONGLE_WIFI_NCHAN
+#define DONGLE_WIFI_NCHAN 13
+#endif
+// Onboard SuperMini dual LED on GPIO48 (WS2812 RGB + red LED on some revisions); set -1 to disable.
+#ifndef DONGLE_ONBOARD_LED_PIN
+#define DONGLE_ONBOARD_LED_PIN 48
+#endif
+// Default keeps 11B|11G|11N because eye-tracking cameras transmit ESP-NOW video at 11G 12M/6M.
+// Only define DONGLE_WIFI_FORCE_11B for low-rate bench testing (it will drop 11G/11N eye video!).
 
 // --- Video Ring (ESP-NOW -> USB "CYU2") ---
 constexpr size_t RING_SLOTS = 48;
@@ -118,11 +142,44 @@ static void fillCmdTxBuffer(uint8_t* txBuf) {
  slime_spi::encodeCmd(txBuf, cSeq, cId, cArg);
 }
 
-static inline bool serialWriteAtomic(const uint8_t* data, size_t len) {
- if (size_t(Serial.availableForWrite()) < len) {
-  return false;
+// TinyUSB CDC TX FIFO on ESP32-S3 is only 64 B (CFG_TUD_CDC_TX_BUFSIZE=64), so
+// checking availableForWrite() >= len permanently blocks every CYU2/CYT2 packet!
+// Stream directly via tud_cdc_n_write() (usbTxTask is the sole writer), flushing
+// only when the FIFO fills or the packet ends, to approach full USB FS bandwidth.
+static inline bool serialWriteChunked(const uint8_t* data, size_t len, uint32_t timeoutMs = 20) {
+ size_t off = 0;
+ uint32_t lastProgressMs = millis();
+ uint32_t spinStartUs = micros();
+ while (off < len) {
+  if (!tud_cdc_n_connected(0)) {
+   return false;
+  }
+  size_t avail = tud_cdc_n_write_available(0);
+  if (avail > 0) {
+   size_t chunk = (len - off < avail) ? (len - off) : avail;
+   size_t sent = tud_cdc_n_write(0, data + off, chunk);
+   if (sent > 0) {
+    off += sent;
+    lastProgressMs = millis();
+    spinStartUs = micros();
+    if (sent == avail || off == len) {
+     tud_cdc_n_write_flush(0);
+    }
+    continue;
+   }
+  }
+  tud_cdc_n_write_flush(0);
+  if (uint32_t(millis() - lastProgressMs) >= timeoutMs) {
+   return false;
+  }
+  if (uint32_t(micros() - spinStartUs) >= 2000U) {
+   vTaskDelay(1);
+   spinStartUs = micros();
+  } else {
+   taskYIELD();
+  }
  }
- return Serial.write(data, len) == len;
+ return true;
 }
 
 // Single producer (Wi-Fi RX task on Core 0); ringMux guards index transitions only.
@@ -398,7 +455,7 @@ static void usbTxTask(void*) {
    bridge::encodeUsbStatsPacket(stats, lp, rp, rd, ud,
                                 bridge::ESPNOW_DIRECT_CHANNEL, rssi,
                                 statsFlags);
-   if (!serialWriteAtomic(stats, sizeof(stats))) {
+   if (!serialWriteChunked(stats, sizeof(stats), 5)) {
     portENTER_CRITICAL(&ringMux);
     ++usbDrops;
     portEXIT_CRITICAL(&ringMux);
@@ -410,7 +467,7 @@ static void usbTxTask(void*) {
     pdPkt, pt.state, pt.ccPin, pt.flags, pt.chipId,
     pt.vbusMv, pt.contractMv, pt.contractMa,
     pt.swapCount, pt.lastRxMsgType, pt.rxPktCount);
-   if (!serialWriteAtomic(pdPkt, sizeof(pdPkt))) {
+   if (!serialWriteChunked(pdPkt, sizeof(pdPkt), 5)) {
     portENTER_CRITICAL(&ringMux);
     ++usbDrops;
     portEXIT_CRITICAL(&ringMux);
@@ -432,22 +489,22 @@ static void usbTxTask(void*) {
    uint16_t len = slimeRing[tail].totalLen;
    memcpy(slimeLocalBuf, slimeRing[tail].buf, len);
 
-   if (hostActive && !serialWriteAtomic(slimeLocalBuf, len)) {
+   if (hostActive && !serialWriteChunked(slimeLocalBuf, len, 15)) {
     portENTER_CRITICAL(&ringMux);
     ++usbDrops;
     portEXIT_CRITICAL(&ringMux);
     backpressure = true;
-    break;
    }
 
    portENTER_CRITICAL(&slimeMux);
    slimeTail = (tail + 1U) % SLIME_RING_SLOTS;
    portEXIT_CRITICAL(&slimeMux);
+   if (backpressure) break;
    pushedAny = true;
   }
 
   // Drain eye-tracking video packets ("CYU2")
-  constexpr unsigned MAX_DRAIN_PER_ITER = 4;
+  constexpr unsigned MAX_DRAIN_PER_ITER = 12;
   if (!backpressure) {
    for (unsigned n = 0; n < MAX_DRAIN_PER_ITER; ++n) {
     portENTER_CRITICAL(&ringMux);
@@ -459,17 +516,17 @@ static void usbTxTask(void*) {
     uint16_t len = ring[tail].totalLen;
     memcpy(localBuf, ring[tail].buf, len);
 
-    if (hostActive && !serialWriteAtomic(localBuf, len)) {
+    if (hostActive && !serialWriteChunked(localBuf, len, 20)) {
      portENTER_CRITICAL(&ringMux);
      ++usbDrops;
      portEXIT_CRITICAL(&ringMux);
      backpressure = true;
-     break;
     }
 
     portENTER_CRITICAL(&ringMux);
     ringTail = (tail + 1U) % RING_SLOTS;
     portEXIT_CRITICAL(&ringMux);
+    if (backpressure) break;
     pushedAny = true;
    }
   }
@@ -492,21 +549,50 @@ void setup() {
  pdCtrl.begin();
 
  esp_log_level_set("*", ESP_LOG_NONE);
+#if DONGLE_ONBOARD_LED_PIN >= 0
+ // Reset WS2812 RGB LED to off, release RMT clock, and hold pin LOW (reduces 3.3V LDO load).
+ rgbLedWrite(DONGLE_ONBOARD_LED_PIN, 0, 0, 0);
+ delayMicroseconds(100);
+ rmtDeinit(DONGLE_ONBOARD_LED_PIN);
+ pinMode(DONGLE_ONBOARD_LED_PIN, OUTPUT);
+ digitalWrite(DONGLE_ONBOARD_LED_PIN, LOW);
+#endif
  Serial.enableReboot(false);
  Serial.setDebugOutput(false);
  Serial.setRxBufferSize(256);
  Serial.setTxTimeoutMs(0); // Non-blocking atomic writes via availableForWrite()
  Serial.begin(115200);
 
+ // Ensure NVS is healthy before Wi-Fi starts so PHY RF calibration data loads/saves cleanly.
+ esp_err_t nvsErr = nvs_flash_init();
+ if (nvsErr == ESP_ERR_NVS_NO_FREE_PAGES || nvsErr == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+  nvs_flash_erase();
+  nvs_flash_init();
+ }
+
  WiFi.persistent(false);
  WiFi.mode(WIFI_STA);
  WiFi.disconnect(false, false);
  WiFi.setSleep(false);
  esp_wifi_set_ps(WIFI_PS_NONE);
+ wifi_country_t country = {};
+ country.cc[0] = DONGLE_WIFI_COUNTRY_CC[0];
+ country.cc[1] = DONGLE_WIFI_COUNTRY_CC[1];
+ country.cc[2] = '\0';
+ country.schan = DONGLE_WIFI_SCHAN;
+ country.nchan = DONGLE_WIFI_NCHAN;
+ country.max_tx_power = 20;
+ country.policy = WIFI_COUNTRY_POLICY_MANUAL;
+ esp_wifi_set_country(&country);
+#ifdef DONGLE_WIFI_FORCE_11B
+ esp_wifi_set_protocol(WIFI_IF_STA, WIFI_PROTOCOL_11B);
+#else
+ // Keep 11B|11G|11N enabled so 11G 12M/6M (and optional MCS0..4) eye-camera frames are received.
  esp_wifi_set_protocol(WIFI_IF_STA, WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N);
+#endif
  esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT20);
  esp_wifi_set_channel(bridge::ESPNOW_DIRECT_CHANNEL, WIFI_SECOND_CHAN_NONE);
- esp_wifi_set_max_tx_power(80);
+ esp_wifi_set_max_tx_power(DONGLE_TX_POWER_QDBM);
 
  g_espNowOk = (esp_now_init() == ESP_OK);
  if (g_espNowOk) {
