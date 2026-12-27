@@ -16,6 +16,7 @@ constexpr uint32_t USB_VIDEO_MAGIC = 0x32555943U;     // "CYU2" LE
 constexpr uint32_t USB_STATS_MAGIC = 0x32535943U;     // "CYS2" LE
 constexpr uint32_t USB_TRACKING_MAGIC = 0x32545943U;  // "CYT2" LE (SmolSlime samples)
 constexpr uint32_t USB_PD_STATUS_MAGIC = 0x32505943U; // "CYP2" LE (FUSB302B PD telemetry)
+constexpr uint32_t USB_DIAG_MAGIC = 0x32445943U;      // "CYD2" LE (dongle TX power, die temp, CPU MHz)
 constexpr uint32_t USB_HOST_PING_MAGIC = 0x32485943U; // "CYH2" LE
 constexpr uint32_t USB_HOST_RELEASE_MAGIC = 0x32575943U; // "CYW2" LE
 constexpr uint32_t USB_CMD_PAIR_START_MAGIC = 0x32515943U; // "CYQ2" LE (start nRF pairing)
@@ -44,6 +45,7 @@ constexpr size_t USB_STATS_PACKET_BYTES = 24;
 constexpr size_t USB_TRACKING_HEADER_BYTES = 8;
 constexpr size_t USB_TRACKING_TRAILER_BYTES = 2;
 constexpr size_t USB_PD_STATUS_PACKET_BYTES = 20;
+constexpr size_t USB_DIAG_PACKET_BYTES = 12;
 
 // PD status flags for CYP2 packet
 constexpr uint8_t PD_FLAG_VBUS_EN      = 1U << 0;
@@ -182,6 +184,30 @@ constexpr void encodeUsbPdStatusPacket(uint8_t* out20,
  out20[17] = uint8_t((rxPktCount >> 8) & 0xFFU);
  out20[18] = 0;
  out20[19] = usbPdStatusXorCheck(out20);
+}
+
+constexpr uint8_t usbDiagXorCheck(const uint8_t* pkt12) {
+ uint8_t x = 0x5AU;
+ for (size_t i = 4; i < 11; ++i) {
+  x ^= pkt12[i];
+ }
+ return x;
+}
+
+constexpr void encodeUsbDiagPacket(uint8_t* out12,
+                                   int8_t txPowerQdbm,
+                                   int8_t dieTempC,
+                                   uint16_t cpuMhz,
+                                   uint8_t flags) {
+ writeLe32(out12, USB_DIAG_MAGIC);
+ out12[4] = uint8_t(txPowerQdbm);
+ out12[5] = uint8_t(dieTempC);
+ out12[6] = uint8_t(cpuMhz & 0xFFU);
+ out12[7] = uint8_t((cpuMhz >> 8) & 0xFFU);
+ out12[8] = flags;
+ out12[9] = 0;
+ out12[10] = 0;
+ out12[11] = usbDiagXorCheck(out12);
 }
 
 } // namespace bridge

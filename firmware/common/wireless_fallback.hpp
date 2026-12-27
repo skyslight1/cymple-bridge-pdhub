@@ -28,6 +28,15 @@
 #ifndef BRIDGE_EYE
 #define BRIDGE_EYE 0
 #endif
+// ESP32-CAM RF max TX power in 0.25 dBm units (8=2dBm .. 84=21dBm).
+// Default 80 (20 dBm) stays robust with stock S3 ceramic antenna; lower to 44 (11 dBm) after S3 antenna mod.
+#ifndef CAM_ESPNOW_TX_POWER_QDBM
+#define CAM_ESPNOW_TX_POWER_QDBM 80
+#endif
+// Wi-Fi UDP may cross a room to the router; 56 (14 dBm) cuts peak TX heating ~4x vs 80 (20 dBm).
+#ifndef CAM_WIFI_TX_POWER_QDBM
+#define CAM_WIFI_TX_POWER_QDBM 56
+#endif
 
 namespace bridge {
 
@@ -526,6 +535,7 @@ class WirelessFallback {
   }
   espNowDriverReady = true;
   donglePeerAdded = false;
+  esp_wifi_set_max_tx_power(CAM_ESPNOW_TX_POWER_QDBM);
   frameSync().setEspNowEnabled(true);
  }
 
@@ -700,7 +710,7 @@ class WirelessFallback {
   esp_wifi_scan_stop();
   WiFi.setSleep(false);
   esp_wifi_set_ps(WIFI_PS_NONE);
-  esp_wifi_set_max_tx_power(80);
+  esp_wifi_set_max_tx_power(CAM_ESPNOW_TX_POWER_QDBM);
   esp_wifi_set_protocol(WIFI_IF_STA, WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N);
   esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT20);
   esp_err_t chErr = esp_wifi_set_channel(ESPNOW_DIRECT_CHANNEL, WIFI_SECOND_CHAN_NONE);
@@ -735,7 +745,7 @@ class WirelessFallback {
   WiFi.setAutoReconnect(true);
   WiFi.mode(WIFI_STA);
   esp_wifi_set_ps(WIFI_PS_NONE);
-  esp_wifi_set_max_tx_power(80);
+  esp_wifi_set_max_tx_power(CAM_WIFI_TX_POWER_QDBM);
   connect();
   lastNoStaProbeMs = millis();
   debugLog().println("TRANSPORT WIFI_UDP; waiting for Cymple heartbeat");
@@ -751,6 +761,7 @@ class WirelessFallback {
    case ARDUINO_EVENT_WIFI_STA_GOT_IP:
     WiFi.setSleep(false);
     esp_wifi_set_ps(WIFI_PS_NONE);
+    esp_wifi_set_max_tx_power(CAM_WIFI_TX_POWER_QDBM);
     break;
    default:
     break;
@@ -944,13 +955,16 @@ class WirelessFallback {
   char ssidEsc[80];
   escapeJsonStr(ssidCopy, ssidEsc, sizeof(ssidEsc));
 
-  char json[1408];
+  int8_t actualTxQdbm = 0;
+  esp_wifi_get_max_tx_power(&actualTxQdbm);
+  char json[1536];
   int len = snprintf(
    json, sizeof(json),
    "{\"eye\":%d,\"hostname\":\"%s\",\"partition\":\"%s\",\"free_sketch\":%u,"
    "\"spi_mode\":%s,\"transport_mode\":\"%s\",\"ota_busy\":%s,\"wifi_connected\":%s,\"ip\":\"%s\",\"rssi\":%d,"
    "\"ssid\":\"%s\",\"heartbeat_ready\":%s,\"peer\":\"%s\","
    "\"wifi_frames\":%lu,\"wifi_errors\":%lu,\"espnow_frames\":%lu,\"espnow_errors\":%lu,\"espnow_ack_ok\":%lu,\"espnow_ack_fail\":%lu,\"espnow_rate_tier\":%u,\"espnow_channel\":%u,\"wifi_retries\":%lu,"
+   "\"tx_power_qdbm\":%d,\"tx_power_dbm\":%.2f,\"cpu_mhz\":%u,"
    "\"udp_pacing_us\":%u,\"jpeg_quality\":%u,\"brightness\":%d,\"brightness_custom\":%s,"
    "\"auto_exposure\":%s,\"ae_level\":%d,\"aec_value\":%u,\"gain_ceiling\":%u,"
    "\"spi_frame\":%lu,\"drops\":%lu,\"camera_status\":%u,\"dma_status\":%u,"
@@ -962,6 +976,7 @@ class WirelessFallback {
    ipStr, conn ? int(rssiVal) : 0, ssidEsc, hbReady ? "true" : "false", peerStr,
    (unsigned long)fSent, (unsigned long)sErr, (unsigned long)eSent, (unsigned long)eErr,
    (unsigned long)eAckOk, (unsigned long)eAckFail, unsigned(eTier), unsigned(eCh), (unsigned long)retries,
+   int(actualTxQdbm), double(actualTxQdbm) * 0.25, unsigned(getCpuFrequencyMhz()),
    unsigned(pac), unsigned(cam.quality), int(cam.brightness), cam.brightnessCustom ? "true" : "false",
    cam.autoExposure ? "true" : "false", int(cam.aeLevel), unsigned(cam.aecValue), unsigned(cam.gainCeiling),
    (unsigned long)snap.spiFrame, (unsigned long)snap.drops, unsigned(snap.cameraStatus), unsigned(snap.dmaStatus),

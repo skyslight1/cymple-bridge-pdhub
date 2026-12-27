@@ -197,7 +197,7 @@ static inline bool serialWriteChunked(const uint8_t* data, size_t len, uint32_t 
   if (uint32_t(millis() - lastProgressMs) >= timeoutMs) {
    return false;
   }
-  if (uint32_t(micros() - spinStartUs) >= 4000U) {
+  if (uint32_t(micros() - spinStartUs) >= 1000U) {
    vTaskDelay(1);
    spinStartUs = micros();
   } else {
@@ -497,6 +497,19 @@ static void usbTxTask(void*) {
     ++usbDrops;
     portEXIT_CRITICAL(&ringMux);
    }
+
+   int8_t actualTxQdbm = 0;
+   esp_wifi_get_max_tx_power(&actualTxQdbm);
+   float dieTempF = temperatureRead();
+   int8_t dieTempC = (dieTempF >= -40.0f && dieTempF <= 125.0f) ? int8_t(dieTempF + (dieTempF >= 0.0f ? 0.5f : -0.5f)) : int8_t(-128);
+   uint8_t diagPkt[bridge::USB_DIAG_PACKET_BYTES];
+   bridge::encodeUsbDiagPacket(diagPkt, actualTxQdbm, dieTempC, uint16_t(getCpuFrequencyMhz()),
+                               uint8_t(g_espNowOk ? 1U : 0U));
+   if (!serialWriteChunked(diagPkt, sizeof(diagPkt), 5)) {
+    portENTER_CRITICAL(&ringMux);
+    ++usbDrops;
+    portEXIT_CRITICAL(&ringMux);
+   }
   }
 
   bool pushedAny = false;
@@ -641,6 +654,7 @@ void setup() {
 
  g_espNowOk = (esp_now_init() == ESP_OK);
  if (g_espNowOk) {
+  esp_wifi_set_max_tx_power(DONGLE_TX_POWER_QDBM);
   esp_now_peer_info_t peer = {};
   memcpy(peer.peer_addr, BCAST_MAC, 6);
   peer.channel = 0;

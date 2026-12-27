@@ -9,14 +9,21 @@ CONFIG_ENV = os.environ.get('ARDUINO_CLI_CONFIG', '')
 CONFIG = pathlib.Path(CONFIG_ENV) if CONFIG_ENV else None
 CACHE_ROOT = pathlib.Path(os.environ.get('FIRMWARE_BUILD_CACHE', str(ROOT / '.build_cache')))
 FQBN = 'esp32:esp32:esp32cam:FlashMode=dio,FlashFreq=40,PartitionScheme=min_spiffs'
-DONGLE_CPU_FREQ_DEFAULT = os.environ.get('DONGLE_CPU_FREQ', '160')
+CAM_CPU_FREQ_DEFAULT = os.environ.get('CAM_CPU_FREQ', '160')
+CAM_ESPNOW_TX_POWER_QDBM_DEFAULT = int(os.environ.get('CAM_ESPNOW_TX_POWER_QDBM', '80'))  # 80 = 20 dBm max (stock S3 antenna safe)
+CAM_WIFI_TX_POWER_QDBM_DEFAULT = int(os.environ.get('CAM_WIFI_TX_POWER_QDBM', '56'))      # 56 = 14.0 dBm
+DONGLE_CPU_FREQ_DEFAULT = os.environ.get('DONGLE_CPU_FREQ', '80')
 DONGLE_TX_POWER_QDBM_DEFAULT = int(os.environ.get('DONGLE_TX_POWER_QDBM', '34'))  # 34 = 8.5 dBm (40 = 10 dBm)
 DONGLE_CDC_TX_BUFSIZE_DEFAULT = int(os.environ.get('DONGLE_CDC_TX_BUFSIZE', '2048'))  # 2048 B TinyUSB TX FIFO (stock=64)
 ESPNOW_CHANNEL_DEFAULT = int(os.environ.get('ESPNOW_DIRECT_CHANNEL', '6'))  # Ch 6 avoids S3 native USB ch 1-5 noise
 ESPNOW_MAX_FPS_DEFAULT = int(os.environ.get('ESPNOW_MAX_FPS', '0'))  # 0=unlimited (verified 45.6/45.7 FPS w/ 2048B FIFO)
 
 
-def dongle_fqbn(cpu_freq='160'):
+def cam_fqbn(cpu_freq='160'):
+    return f'esp32:esp32:esp32cam:CPUFreq={cpu_freq},FlashMode=dio,FlashFreq=40,PartitionScheme=min_spiffs'
+
+
+def dongle_fqbn(cpu_freq='80'):
     return (
         'esp32:esp32:esp32s3:USBMode=default,CDCOnBoot=cdc,FlashMode=dio,'
         f'FlashSize=4M,PSRAM=disabled,PartitionScheme=min_spiffs,CPUFreq={cpu_freq}'
@@ -42,7 +49,7 @@ def run(argv, log):
             raise subprocess.CalledProcessError(process.returncode, argv)
 
 
-def build_dongle(common_flag, source_hash_fn, cpu_freq='160', tx_power_qdbm=34, force_11b=False, espnow_channel=6, cdc_tx_bufsize=2048):
+def build_dongle(common_flag, source_hash_fn, cpu_freq='80', tx_power_qdbm=34, force_11b=False, espnow_channel=6, cdc_tx_bufsize=2048):
     fqbn = dongle_fqbn(cpu_freq)
     extra_flags = f'{common_flag} -DDONGLE_TX_POWER_QDBM={int(tx_power_qdbm)} -DESPNOW_DIRECT_CHANNEL_NUM={int(espnow_channel)} -DDONGLE_CDC_TX_BUFSIZE={int(cdc_tx_bufsize)}'
     if force_11b:
@@ -86,6 +93,12 @@ def main():
                     help='ESP-NOW channel shared by left/right/dongle_s3 (default 6)')
     ap.add_argument('--espnow-max-fps', type=int, default=ESPNOW_MAX_FPS_DEFAULT,
                     help='Per-eye ESP-NOW max FPS cap (default 0=unlimited; e.g. 30 for lower heat)')
+    ap.add_argument('--cam-cpu-freq', choices=['80', '160', '240'], default=CAM_CPU_FREQ_DEFAULT,
+                    help='ESP32-CAM CPU frequency in MHz (default 160; verified 46 FPS w/ lower heat)')
+    ap.add_argument('--cam-espnow-tx-power-qdbm', type=int, default=CAM_ESPNOW_TX_POWER_QDBM_DEFAULT,
+                    help='ESP32-CAM ESP-NOW TX power in 0.25 dBm units (default 80 = 20 dBm; lower to 44 after S3 antenna mod)')
+    ap.add_argument('--cam-wifi-tx-power-qdbm', type=int, default=CAM_WIFI_TX_POWER_QDBM_DEFAULT,
+                    help='ESP32-CAM Wi-Fi UDP TX power in 0.25 dBm units (default 56 = 14.0 dBm)')
     ap.add_argument('--dongle-cpu-freq', choices=['80', '160', '240'], default=DONGLE_CPU_FREQ_DEFAULT)
     ap.add_argument('--dongle-tx-power-qdbm', type=int, default=DONGLE_TX_POWER_QDBM_DEFAULT,
                     help='0.25 dBm units (default 34 = 8.5 dBm; 40 = 10 dBm; 80 = 20 dBm)')
@@ -105,11 +118,19 @@ def main():
         return {p.relative_to(ROOT).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(ROOT.rglob('*')) if p.is_file() and not set(p.relative_to(ROOT).parts) & {'out', '.build_cache', '__pycache__'}}
 
     variant = 'codec-selftest' if a.codec_selftest else 'release'
+    eye_fqbn = cam_fqbn(a.cam_cpu_freq)
     eyes = [] if a.eye == 'none' else (['left', 'right'] if a.eye == 'all' else [a.eye])
     for eye in eyes:
         build = CACHE_ROOT / variant / eye
         out = ROOT / 'out' / variant / eye; out.mkdir(parents=True, exist_ok=True)
-        flags = '-I' + ROOT.joinpath('common').as_posix() + f' -DESPNOW_DIRECT_CHANNEL_NUM={int(a.espnow_channel)} -DESPNOW_MAX_FPS_VAL={int(a.espnow_max_fps)}' + (' -DBRIDGE_CODEC_SELFTEST=1' if a.codec_selftest else '')
+        flags = (
+            '-I' + ROOT.joinpath('common').as_posix() +
+            f' -DESPNOW_DIRECT_CHANNEL_NUM={int(a.espnow_channel)}'
+            f' -DESPNOW_MAX_FPS_VAL={int(a.espnow_max_fps)}'
+            f' -DCAM_ESPNOW_TX_POWER_QDBM={int(a.cam_espnow_tx_power_qdbm)}'
+            f' -DCAM_WIFI_TX_POWER_QDBM={int(a.cam_wifi_tx_power_qdbm)}' +
+            (' -DBRIDGE_CODEC_SELFTEST=1' if a.codec_selftest else '')
+        )
         fixture = ROOT.parent / 'protocol_tests/vectors/golden-v1.json'
         fixture_hash = None
         if a.codec_selftest:
@@ -132,14 +153,15 @@ def main():
             generated = out / 'fixture_asserts.hpp'; generated.write_text('\n'.join(lines), encoding='utf-8')
             flags += ' -include ' + generated.as_posix()
             print('PUBLIC_FIXTURE_COMPILE_ASSERTS', count, 'sha256', fixture_hash, flush=True)
-        argv = [CLI, 'compile', '--fqbn', FQBN, *config_args(), '--build-path', build, '--output-dir', out, '--build-property', 'compiler.cpp.extra_flags=' + flags, ROOT / eye]
+        argv = [CLI, 'compile', '--fqbn', eye_fqbn, *config_args(), '--build-path', build, '--output-dir', out, '--build-property', 'compiler.cpp.extra_flags=' + flags, ROOT / eye]
         run(argv, out / 'build.log')
         artifacts = {p.name: {'bytes': p.stat().st_size, 'sha256': hashlib.sha256(p.read_bytes()).hexdigest()} for p in out.iterdir() if p.suffix in ('.bin', '.elf', '.map')}
         if not any(n.endswith('.ino.bin') for n in artifacts):
             raise SystemExit('FAIL missing application binary')
         source = collect_sources()
         manifest = {
-            'schema': 'cymple-firmware-build-v1', 'eye': eye, 'eye_id': 0 if eye == 'left' else 1, 'core': '3.3.12', 'idf': '5.5.5', 'fqbn': FQBN, 'variant': variant,
+            'schema': 'cymple-firmware-build-v1', 'eye': eye, 'eye_id': 0 if eye == 'left' else 1, 'core': '3.3.12', 'idf': '5.5.5', 'fqbn': eye_fqbn, 'variant': variant,
+            'thermal_rf': {'cpu_freq_mhz': int(a.cam_cpu_freq), 'espnow_tx_power_qdbm': int(a.cam_espnow_tx_power_qdbm), 'espnow_tx_power_dbm': int(a.cam_espnow_tx_power_qdbm) * 0.25, 'wifi_tx_power_qdbm': int(a.cam_wifi_tx_power_qdbm), 'wifi_tx_power_dbm': int(a.cam_wifi_tx_power_qdbm) * 0.25},
             'spi': {'host': 'SPI2', 'mode': 1, 'slot_bytes': 256, 'sck': 14, 'mosi': 13, 'miso': 12, 'cs': 15, 'queue_depth': 2},
             'camera': {'format': 'JPEG', 'size': 'QVGA', 'quality': 7, 'fb_count': 3, 'grab': 'LATEST', 'xclk_hz': 20000000, 'core': 1},
             'argv': [str(x) for x in argv], 'artifacts': artifacts, 'source_sha256': source, 'device_execution': 'NOT_RUN',
