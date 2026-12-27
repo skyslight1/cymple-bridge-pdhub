@@ -1624,6 +1624,21 @@ public:
   if (curMode == WirelessMode::ESPNOW_DIRECT) {
    if (!espNowDriverReady || !donglePeerAdded) return;
 
+#ifndef ESPNOW_MAX_FPS_VAL
+#define ESPNOW_MAX_FPS_VAL 0
+#endif
+#if ESPNOW_MAX_FPS_VAL > 0
+   // Cap ESP-NOW frame rate per eye (keeps Q=7 quality + leaves headroom for USB FS & CYT2).
+   // Excess frames are skipped before send so every transmitted frame is the newest capture.
+   static int64_t s_lastEspNowFrameUs = 0;
+   constexpr int64_t ESPNOW_MIN_FRAME_INTERVAL_US = 1000000LL / ESPNOW_MAX_FPS_VAL;
+   int64_t nowFrameUs = esp_timer_get_time();
+   if (s_lastEspNowFrameUs != 0 && (nowFrameUs - s_lastEspNowFrameUs) < ESPNOW_MIN_FRAME_INTERVAL_US) {
+    return;
+   }
+   s_lastEspNowFrameUs = nowFrameUs;
+#endif
+
    if (BRIDGE_EYE == 1 && frameSync().isSynced()) {
     delayMicroseconds(600);
     if (!stillWireless() || !ready()) return;

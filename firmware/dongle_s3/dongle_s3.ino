@@ -57,13 +57,38 @@ constexpr int PIN_SPI_MISO    = 13;
 #ifndef DONGLE_ONBOARD_LED_PIN
 #define DONGLE_ONBOARD_LED_PIN 48
 #endif
+// Override precompiled TinyUSB CDC TX FIFO size (default 64 B -> 2048 B) via
+// linker flag -Wl,--wrap=tu_edpt_stream_init in build.py (zero global core edits).
+// Set 0 to leave stock 64 B FIFO untouched.
+#ifndef DONGLE_CDC_TX_BUFSIZE
+#define DONGLE_CDC_TX_BUFSIZE 2048
+#endif
 // Default keeps 11B|11G|11N because eye-tracking cameras transmit ESP-NOW video at 11G 12M/6M.
 // Only define DONGLE_WIFI_FORCE_11B for low-rate bench testing (it will drop 11G/11N eye video!).
 
 // --- Video Ring (ESP-NOW -> USB "CYU2") ---
-constexpr size_t RING_SLOTS = 48;
+// 88 slots (~124 KB) absorb dual-eye simultaneous bursts while leaving >110 KB RAM free.
+constexpr size_t RING_SLOTS = 88;
 constexpr size_t SLOT_MAX_BYTES =
  bridge::USB_VIDEO_HEADER_BYTES + 12 + bridge::CYMPLE_UDP_MAX_PAYLOAD + bridge::USB_VIDEO_TRAILER_BYTES;
+
+// Deferred-modulo Fletcher-16: exact match to bridge::fletcher16 for len <= 2048 B
+// (max s2 = 170 + 2048*85 + 255*2048*2049/2 ≈ 5.35e8 << UINT32_MAX).
+constexpr uint16_t fletcher16Fast(const uint8_t* data, size_t len) {
+ uint32_t s1 = 0x55U;
+ uint32_t s2 = 0xAAU;
+ for (size_t i = 0; i < len; ++i) {
+  s1 += data[i];
+  s2 += s1;
+ }
+ s1 %= 255U;
+ s2 %= 255U;
+ return uint16_t((s2 << 8) | s1);
+}
+constexpr uint8_t FLETCHER_TEST_VEC[] = {'C','Y','M','P','L','E','_','T','E','S','T', 0xFF, 0x00, 0xFE, 0x7F};
+static_assert(fletcher16Fast(FLETCHER_TEST_VEC, sizeof(FLETCHER_TEST_VEC)) ==
+              bridge::fletcher16(FLETCHER_TEST_VEC, sizeof(FLETCHER_TEST_VEC)),
+              "fletcher16Fast must match bridge::fletcher16");
 
 struct UsbSlot {
  uint16_t totalLen = 0;
@@ -142,11 +167,11 @@ static void fillCmdTxBuffer(uint8_t* txBuf) {
  slime_spi::encodeCmd(txBuf, cSeq, cId, cArg);
 }
 
-// TinyUSB CDC TX FIFO on ESP32-S3 is only 64 B (CFG_TUD_CDC_TX_BUFSIZE=64), so
-// checking availableForWrite() >= len permanently blocks every CYU2/CYT2 packet!
-// Stream directly via tud_cdc_n_write() (usbTxTask is the sole writer), flushing
-// only when the FIFO fills or the packet ends, to approach full USB FS bandwidth.
-static inline bool serialWriteChunked(const uint8_t* data, size_t len, uint32_t timeoutMs = 20) {
+// TinyUSB CDC TX FIFO on ESP32-S3 is only 64 B (CFG_TUD_CDC_TX_BUFSIZE=64).
+// Stream directly via tud_cdc_n_write() (usbTxTask is the sole writer).
+// When flushAtEnd=false and another packet is already queued, skip the trailing
+// short-packet flush so the next packet packs tightly into the 64 B FIFO.
+static inline bool serialWriteChunked(const uint8_t* data, size_t len, uint32_t timeoutMs = 20, bool flushAtEnd = true) {
  size_t off = 0;
  uint32_t lastProgressMs = millis();
  uint32_t spinStartUs = micros();
@@ -162,7 +187,7 @@ static inline bool serialWriteChunked(const uint8_t* data, size_t len, uint32_t 
     off += sent;
     lastProgressMs = millis();
     spinStartUs = micros();
-    if (sent == avail || off == len) {
+    if (sent == avail || (flushAtEnd && off == len)) {
      tud_cdc_n_write_flush(0);
     }
     continue;
@@ -172,7 +197,7 @@ static inline bool serialWriteChunked(const uint8_t* data, size_t len, uint32_t 
   if (uint32_t(millis() - lastProgressMs) >= timeoutMs) {
    return false;
   }
-  if (uint32_t(micros() - spinStartUs) >= 2000U) {
+  if (uint32_t(micros() - spinStartUs) >= 4000U) {
    vTaskDelay(1);
    spinStartUs = micros();
   } else {
@@ -213,7 +238,9 @@ static void onEspNowRecv(const esp_now_recv_info_t* info, const uint8_t* data, i
  UsbSlot& s = ring[head];
  bridge::encodeUsbVideoHeader(s.buf, payloadLen, eye);
  memcpy(s.buf + bridge::USB_VIDEO_HEADER_BYTES, cymple, payloadLen);
- bridge::encodeUsbVideoTrailer(s.buf + bridge::USB_VIDEO_HEADER_BYTES + payloadLen, cymple, payloadLen);
+ uint16_t sum = fletcher16Fast(cymple, payloadLen);
+ s.buf[bridge::USB_VIDEO_HEADER_BYTES + payloadLen] = uint8_t(sum & 0xFFU);
+ s.buf[bridge::USB_VIDEO_HEADER_BYTES + payloadLen + 1] = uint8_t((sum >> 8) & 0xFFU);
  s.totalLen = uint16_t(bridge::USB_VIDEO_HEADER_BYTES + payloadLen + bridge::USB_VIDEO_TRAILER_BYTES);
 
  portENTER_CRITICAL(&ringMux);
@@ -361,8 +388,6 @@ static void usbTxTask(void*) {
  uint8_t rateOverride = 0;
  bool releasing = false;
  uint32_t releaseStartMs = 0;
- uint8_t localBuf[SLOT_MAX_BYTES];
- uint8_t slimeLocalBuf[SLIME_SLOT_MAX_BYTES];
 
  for (;;) {
   while (Serial.available() > 0) {
@@ -486,10 +511,9 @@ static void usbTxTask(void*) {
    portEXIT_CRITICAL(&slimeMux);
    if (tail == head) break;
 
-   uint16_t len = slimeRing[tail].totalLen;
-   memcpy(slimeLocalBuf, slimeRing[tail].buf, len);
-
-   if (hostActive && !serialWriteChunked(slimeLocalBuf, len, 15)) {
+   size_t nextTail = (tail + 1U) % SLIME_RING_SLOTS;
+   const SlimeSlot& sslot = slimeRing[tail];
+   if (hostActive && !serialWriteChunked(sslot.buf, sslot.totalLen, 15, nextTail == head)) {
     portENTER_CRITICAL(&ringMux);
     ++usbDrops;
     portEXIT_CRITICAL(&ringMux);
@@ -497,14 +521,14 @@ static void usbTxTask(void*) {
    }
 
    portENTER_CRITICAL(&slimeMux);
-   slimeTail = (tail + 1U) % SLIME_RING_SLOTS;
+   slimeTail = nextTail;
    portEXIT_CRITICAL(&slimeMux);
    if (backpressure) break;
    pushedAny = true;
   }
 
-  // Drain eye-tracking video packets ("CYU2")
-  constexpr unsigned MAX_DRAIN_PER_ITER = 12;
+  // Drain eye-tracking video packets ("CYU2") zero-copy directly from ring[tail]
+  constexpr unsigned MAX_DRAIN_PER_ITER = 32;
   if (!backpressure) {
    for (unsigned n = 0; n < MAX_DRAIN_PER_ITER; ++n) {
     portENTER_CRITICAL(&ringMux);
@@ -513,10 +537,9 @@ static void usbTxTask(void*) {
     portEXIT_CRITICAL(&ringMux);
     if (tail == head) break;
 
-    uint16_t len = ring[tail].totalLen;
-    memcpy(localBuf, ring[tail].buf, len);
-
-    if (hostActive && !serialWriteChunked(localBuf, len, 20)) {
+    size_t nextTail = (tail + 1U) % RING_SLOTS;
+    const UsbSlot& vslot = ring[tail];
+    if (hostActive && !serialWriteChunked(vslot.buf, vslot.totalLen, 20, nextTail == head)) {
      portENTER_CRITICAL(&ringMux);
      ++usbDrops;
      portEXIT_CRITICAL(&ringMux);
@@ -524,7 +547,7 @@ static void usbTxTask(void*) {
     }
 
     portENTER_CRITICAL(&ringMux);
-    ringTail = (tail + 1U) % RING_SLOTS;
+    ringTail = nextTail;
     portEXIT_CRITICAL(&ringMux);
     if (backpressure) break;
     pushedAny = true;
@@ -542,6 +565,28 @@ static void usbTxTask(void*) {
 }
 
 } // namespace
+
+#if DONGLE_CDC_TX_BUFSIZE > 64
+// Expands TinyUSB CDC device TX software FIFO from stock 64 B to DONGLE_CDC_TX_BUFSIZE
+// (power of 2, <= 16384 B). Linked with -Wl,--wrap=tu_edpt_stream_init.
+// Note: TinyUSB USB FS bulk endpoint hardware packet size stays standard 64 B;
+// only the internal RAM FIFO expands so writes pipeline across USB transactions.
+alignas(4) static uint8_t g_cdcTxBigBuf[2][DONGLE_CDC_TX_BUFSIZE];
+static uint8_t g_cdcTxBigIdx = 0;
+
+extern "C" bool __real_tu_edpt_stream_init(void* s, bool is_host, bool is_tx,
+                                           bool overwritable, uint8_t* buf,
+                                           uint16_t bufsize, uint8_t* ep_buf);
+extern "C" bool __wrap_tu_edpt_stream_init(void* s, bool is_host, bool is_tx,
+                                           bool overwritable, uint8_t* buf,
+                                           uint16_t bufsize, uint8_t* ep_buf) {
+ if (!is_host && is_tx && bufsize == 64U && ep_buf == nullptr && g_cdcTxBigIdx < 2U) {
+  buf = g_cdcTxBigBuf[g_cdcTxBigIdx++];
+  bufsize = uint16_t(DONGLE_CDC_TX_BUFSIZE);
+ }
+ return __real_tu_edpt_stream_init(s, is_host, is_tx, overwritable, buf, bufsize, ep_buf);
+}
+#endif
 
 void setup() {
  // Safety first: keep VBUS_Q2 OFF and nRF52840 RESET released before USB/Wi-Fi init.

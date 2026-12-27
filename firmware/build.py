@@ -11,7 +11,9 @@ CACHE_ROOT = pathlib.Path(os.environ.get('FIRMWARE_BUILD_CACHE', str(ROOT / '.bu
 FQBN = 'esp32:esp32:esp32cam:FlashMode=dio,FlashFreq=40,PartitionScheme=min_spiffs'
 DONGLE_CPU_FREQ_DEFAULT = os.environ.get('DONGLE_CPU_FREQ', '160')
 DONGLE_TX_POWER_QDBM_DEFAULT = int(os.environ.get('DONGLE_TX_POWER_QDBM', '34'))  # 34 = 8.5 dBm (40 = 10 dBm)
+DONGLE_CDC_TX_BUFSIZE_DEFAULT = int(os.environ.get('DONGLE_CDC_TX_BUFSIZE', '2048'))  # 2048 B TinyUSB TX FIFO (stock=64)
 ESPNOW_CHANNEL_DEFAULT = int(os.environ.get('ESPNOW_DIRECT_CHANNEL', '6'))  # Ch 6 avoids S3 native USB ch 1-5 noise
+ESPNOW_MAX_FPS_DEFAULT = int(os.environ.get('ESPNOW_MAX_FPS', '0'))  # 0=unlimited (verified 45.6/45.7 FPS w/ 2048B FIFO)
 
 
 def dongle_fqbn(cpu_freq='160'):
@@ -40,21 +42,24 @@ def run(argv, log):
             raise subprocess.CalledProcessError(process.returncode, argv)
 
 
-def build_dongle(common_flag, source_hash_fn, cpu_freq='160', tx_power_qdbm=34, force_11b=False, espnow_channel=6):
+def build_dongle(common_flag, source_hash_fn, cpu_freq='160', tx_power_qdbm=34, force_11b=False, espnow_channel=6, cdc_tx_bufsize=2048):
     fqbn = dongle_fqbn(cpu_freq)
-    extra_flags = f'{common_flag} -DDONGLE_TX_POWER_QDBM={int(tx_power_qdbm)} -DESPNOW_DIRECT_CHANNEL_NUM={int(espnow_channel)}'
+    extra_flags = f'{common_flag} -DDONGLE_TX_POWER_QDBM={int(tx_power_qdbm)} -DESPNOW_DIRECT_CHANNEL_NUM={int(espnow_channel)} -DDONGLE_CDC_TX_BUFSIZE={int(cdc_tx_bufsize)}'
     if force_11b:
         extra_flags += ' -DDONGLE_WIFI_FORCE_11B=1'
     build = CACHE_ROOT / 'release' / 'dongle_s3'
     out = ROOT / 'out/release/dongle_s3'; out.mkdir(parents=True, exist_ok=True)
-    argv = [CLI, 'compile', '--fqbn', fqbn, *config_args(), '--build-path', build, '--output-dir', out, '--build-property', 'compiler.cpp.extra_flags=' + extra_flags, ROOT / 'dongle_s3']
+    argv = [CLI, 'compile', '--fqbn', fqbn, *config_args(), '--build-path', build, '--output-dir', out, '--build-property', 'compiler.cpp.extra_flags=' + extra_flags]
+    if int(cdc_tx_bufsize) > 64:
+        argv += ['--build-property', 'compiler.c.elf.extra_flags=-Wl,--wrap=tu_edpt_stream_init']
+    argv += [ROOT / 'dongle_s3']
     run(argv, out / 'build.log')
     artifacts = {p.name: {'bytes': p.stat().st_size, 'sha256': hashlib.sha256(p.read_bytes()).hexdigest()} for p in out.iterdir() if p.suffix in ('.bin', '.elf', '.map')}
     if not any(n.endswith('.ino.bin') for n in artifacts):
         raise SystemExit('FAIL missing dongle application binary')
     manifest = {
         'schema': 'cymple-dongle-s3-build-v1', 'target': 'dongle_s3', 'core': '3.3.12', 'idf': '5.5.5', 'fqbn': fqbn,
-        'usb': {'mode': 'USB-OTG TinyUSB CDC', 'vid': '0x303A'},
+        'usb': {'mode': 'USB-OTG TinyUSB CDC', 'vid': '0x303A', 'cdc_tx_bufsize': int(cdc_tx_bufsize), 'wrap_tu_edpt_stream_init': int(cdc_tx_bufsize) > 64},
         's3_supermini_tuning': {
             'psram': 'disabled',
             'cpu_freq_mhz': int(cpu_freq),
@@ -69,7 +74,7 @@ def build_dongle(common_flag, source_hash_fn, cpu_freq='160', tx_power_qdbm=34, 
         'argv': [str(x) for x in argv], 'artifacts': artifacts, 'source_sha256': source_hash_fn(), 'device_execution': 'NOT_RUN',
     }
     (out / 'manifest.json').write_text(json.dumps(manifest, indent=2), encoding='utf-8')
-    print('BUILT dongle_s3 release artifacts', len(artifacts), f'ch={espnow_channel} cpu={cpu_freq}MHz tx={tx_power_qdbm*0.25:.2f}dBm', 'device execution NOT_RUN', flush=True)
+    print('BUILT dongle_s3 release artifacts', len(artifacts), f'ch={espnow_channel} cpu={cpu_freq}MHz tx={tx_power_qdbm*0.25:.2f}dBm cdc_tx={cdc_tx_bufsize}B', 'device execution NOT_RUN', flush=True)
 
 
 def main():
@@ -79,9 +84,13 @@ def main():
     ap.add_argument('--dongle', action='store_true')
     ap.add_argument('--espnow-channel', type=int, choices=range(1, 14), default=ESPNOW_CHANNEL_DEFAULT,
                     help='ESP-NOW channel shared by left/right/dongle_s3 (default 6)')
+    ap.add_argument('--espnow-max-fps', type=int, default=ESPNOW_MAX_FPS_DEFAULT,
+                    help='Per-eye ESP-NOW max FPS cap (default 0=unlimited; e.g. 30 for lower heat)')
     ap.add_argument('--dongle-cpu-freq', choices=['80', '160', '240'], default=DONGLE_CPU_FREQ_DEFAULT)
     ap.add_argument('--dongle-tx-power-qdbm', type=int, default=DONGLE_TX_POWER_QDBM_DEFAULT,
                     help='0.25 dBm units (default 34 = 8.5 dBm; 40 = 10 dBm; 80 = 20 dBm)')
+    ap.add_argument('--dongle-cdc-tx-bufsize', type=int, default=DONGLE_CDC_TX_BUFSIZE_DEFAULT,
+                    help='TinyUSB CDC TX FIFO size in bytes (default 2048; stock precompiled=64)')
     ap.add_argument('--dongle-force-11b', action='store_true',
                     help='NOT for normal eye video (drops 11G 12M/6M frames); bench test only')
     a = ap.parse_args()
@@ -100,7 +109,7 @@ def main():
     for eye in eyes:
         build = CACHE_ROOT / variant / eye
         out = ROOT / 'out' / variant / eye; out.mkdir(parents=True, exist_ok=True)
-        flags = '-I' + ROOT.joinpath('common').as_posix() + f' -DESPNOW_DIRECT_CHANNEL_NUM={int(a.espnow_channel)}' + (' -DBRIDGE_CODEC_SELFTEST=1' if a.codec_selftest else '')
+        flags = '-I' + ROOT.joinpath('common').as_posix() + f' -DESPNOW_DIRECT_CHANNEL_NUM={int(a.espnow_channel)} -DESPNOW_MAX_FPS_VAL={int(a.espnow_max_fps)}' + (' -DBRIDGE_CODEC_SELFTEST=1' if a.codec_selftest else '')
         fixture = ROOT.parent / 'protocol_tests/vectors/golden-v1.json'
         fixture_hash = None
         if a.codec_selftest:
@@ -134,7 +143,7 @@ def main():
             'spi': {'host': 'SPI2', 'mode': 1, 'slot_bytes': 256, 'sck': 14, 'mosi': 13, 'miso': 12, 'cs': 15, 'queue_depth': 2},
             'camera': {'format': 'JPEG', 'size': 'QVGA', 'quality': 7, 'fb_count': 3, 'grab': 'LATEST', 'xclk_hz': 20000000, 'core': 1},
             'argv': [str(x) for x in argv], 'artifacts': artifacts, 'source_sha256': source, 'device_execution': 'NOT_RUN',
-            'transport': {'policy': 'spi_valid_transaction_priority', 'fallback_after_ms': 3000, 'espnow_direct': {'channel': int(a.espnow_channel), 'probe_ms': 2500, 'dongle_timeout_ms': 4000, 'max_payload': 1388}, 'wifi': 'Cymple UDP V2 (lwIP socket)', 'heartbeat_port': 23302, 'image_port': 23303, 'payload_bytes': 1388, 'udp_pacing_us': [120, 800], 'provisioning': 'local AP and NVS'},
+            'transport': {'policy': 'spi_valid_transaction_priority', 'fallback_after_ms': 3000, 'espnow_direct': {'channel': int(a.espnow_channel), 'max_fps_per_eye': int(a.espnow_max_fps), 'probe_ms': 2500, 'dongle_timeout_ms': 4000, 'max_payload': 1388}, 'wifi': 'Cymple UDP V2 (lwIP socket)', 'heartbeat_port': 23302, 'image_port': 23303, 'payload_bytes': 1388, 'udp_pacing_us': [120, 800], 'provisioning': 'local AP and NVS'},
             'ota': {'partition_scheme': 'min_spiffs', 'ota_slot_bytes': 1966080, 'web_ota': '/ota', 'arduino_ota_port': 3232, 'mdns': f'cymple-{eye}.local', 'mgmt_task_core': 1},
             'sync': {'wire_gpio': 2, 'priority': 'wire_then_espnow', 'vts_pll': True, 'espnow_div': 4},
             'golden_compile_assert': a.codec_selftest, 'public_fixture_sha256': fixture_hash,
@@ -149,6 +158,7 @@ def main():
             tx_power_qdbm=a.dongle_tx_power_qdbm,
             force_11b=a.dongle_force_11b,
             espnow_channel=a.espnow_channel,
+            cdc_tx_bufsize=a.dongle_cdc_tx_bufsize,
         )
 
 

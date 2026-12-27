@@ -74,11 +74,15 @@ class FrameSync {
  SyncMode mode = SyncMode::NONE;
  bool locked = false;
  uint8_t lockStreak = 0;
+ uint8_t unlockStreak = 0;
+ uint8_t settleSkip = 0;
+ bool errFiltInit = false;
+ int32_t errFiltUs = 0;
+ int32_t iTermQ8 = 0;
  int32_t errUs = 0;
 
  int64_t lastSelfMonoUs = 0;
- uint32_t selfPeriodUs = 35700;
- uint32_t beaconDiv = 0;
+ uint32_t selfPeriodUs = 22000;
 
  // Slave measurements updated from ISR / ESP-NOW callback
  uint32_t wirePeriodUs = 0;
@@ -163,8 +167,9 @@ public:
     }
    }
   } else if (pid == OV2640_PID) {
+   // Symmetric headroom around nominal=28 (~1.35 ms each way) so either crystal can match.
    base = 0;
-   nominal = 16;
+   nominal = 28;
    minVts = 0;
    supported = true;
   }
@@ -245,7 +250,8 @@ public:
     esp_timer_start_once(pulseTimer, uint64_t(waitUs));
    }
 
-   if (espNowActive && (++beaconDiv % 4 == 0)) {
+   // Broadcast 16-byte SyncBeacon every frame (~0.7 KB/s) for 4x lower wireless PLL latency.
+   if (espNowActive) {
     static constexpr uint8_t BCAST_MAC[6] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
     int64_t age = esp_timer_get_time() - fbMonoUs;
     if (age < 0) age = 0;
@@ -296,8 +302,19 @@ public:
   SyncMode nextMode = selectSyncMode(wireFresh, espFresh);
 
   int32_t err = 0;
-  bool nowLocked = false;
-  uint16_t targetVts = vtsNominal;
+  bool nowLocked = locked;
+  uint16_t targetVts = vtsNow;
+  bool updateCtrl = true;
+
+  if (nextMode != mode) {
+   lockStreak = 0;
+   unlockStreak = 0;
+   settleSkip = 0;
+   errFiltInit = false;
+   iTermQ8 = 0;
+   nowLocked = false;
+   targetVts = vtsNominal;
+  }
 
   if (nextMode != SyncMode::NONE) {
    int64_t refUs = (nextMode == SyncMode::WIRE) ? (wireUs + PULSE_ADVANCE_US) : espUs;
@@ -308,25 +325,59 @@ public:
     refPeriod = (ePeriod >= 15000 && ePeriod <= 120000) ? int32_t(ePeriod) : int32_t(period);
    }
    if (refPeriod > 0) {
-    err = wrapPhaseErrorUs(int32_t(fbMonoUs - refUs), refPeriod);
+    int32_t rawErr = wrapPhaseErrorUs(int32_t(fbMonoUs - refUs), refPeriod);
+    // Wrap-safe EMA smoothing suppresses wireless beacon arrival jitter.
+    if (!errFiltInit) {
+     errFiltUs = rawErr;
+     errFiltInit = true;
+    } else {
+     int32_t deltaErr = wrapPhaseErrorUs(rawErr - errFiltUs, refPeriod);
+     if (deltaErr > refPeriod / 4 || deltaErr < -refPeriod / 4) {
+      errFiltUs = rawErr;
+     } else {
+      errFiltUs = wrapPhaseErrorUs(errFiltUs + (deltaErr / 2), refPeriod);
+     }
+    }
+    err = errFiltUs;
+
     int32_t absErr = err < 0 ? -err : err;
-    int32_t lockThresh = (nextMode == SyncMode::WIRE) ? 350 : 1200;
+    int32_t lockThresh = (nextMode == SyncMode::WIRE) ? 350 : 1500;
+    int32_t unlockThresh = (nextMode == SyncMode::WIRE) ? 700 : 2400;
     if (absErr <= lockThresh) {
+     unlockStreak = 0;
      if (lockStreak < 255) ++lockStreak;
+     if (lockStreak >= 6) nowLocked = true;
+    } else if (nowLocked && absErr <= unlockThresh) {
+     unlockStreak = 0;
     } else {
      lockStreak = 0;
+     if (nowLocked) {
+      if (++unlockStreak >= 3) nowLocked = false;
+     }
     }
-    nowLocked = (lockStreak >= 8);
-    if (vtsSupported) {
-     targetVts = computeTargetVts(vtsNominal, vtsMin, err, refPeriod, nextMode);
+
+    // Settling guard: skip 1 frame after changing ADDVSL/VTS so OV2640 latches cleanly.
+    if (settleSkip > 0) {
+     --settleSkip;
+     updateCtrl = false;
+    }
+    if (vtsSupported && updateCtrl) {
+     targetVts = computeTargetVtsPi(vtsNominal, vtsMin, err, refPeriod, nextMode, iTermQ8);
     }
    }
   } else {
    lockStreak = 0;
+   unlockStreak = 0;
+   settleSkip = 0;
+   errFiltInit = false;
+   iTermQ8 = 0;
+   nowLocked = false;
+   targetVts = vtsNominal;
   }
 
   if (vtsSupported && targetVts != vtsNow) {
    writeVts(s, targetVts);
+   settleSkip = 1;
   }
 
   portENTER_CRITICAL(&mux);
